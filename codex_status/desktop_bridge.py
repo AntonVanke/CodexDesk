@@ -91,6 +91,9 @@ class DesktopBridge:
                     async with RPC() as rpc:
                         if action=='switch':
                             await self.desk.switch(rpc,args)
+                        elif action=='switch_verify':
+                            await self.desk.switch(rpc,args)
+                            await self.desk.verify(rpc)
                         elif action=='verify':
                             await self.desk.verify(rpc)
                         elif action=='cancel':
@@ -104,7 +107,8 @@ class DesktopBridge:
                     self.publish_quota()
                 self.events.stage.emit({'projects':'项目清单已同步','switch':'账号切换完成','record':'当前账号已记录',
                                         'configure':'账号设置已保存','refresh':'账号清单已更新',
-                                        'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成'}.get(action,''))
+                                        'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成',
+                                        'switch_verify':'已切换并检查账号'}.get(action,''))
             except Exception as error:
                 self.events.stage.emit(str(error))
             finally:

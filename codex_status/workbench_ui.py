@@ -154,6 +154,7 @@ class Workbench(QWidget):
         self.edit=QPushButton('管理')
         menu=QMenu(self.edit)
         menu.addAction('编辑账号',self.edit_account)
+        self.verify_selected=menu.addAction('切换并在线验证',lambda:self.action.emit('switch_verify',self.selected))
         menu.addAction('从列表移除',self.remove_account)
         self.edit.setMenu(menu)
         bar.addWidget(self.edit)
@@ -236,6 +237,8 @@ class Workbench(QWidget):
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
         self.edit.setVisible(bool(a.get('recorded')))
         self.edit.setEnabled(not self.busy)
+        self.verify_selected.setVisible(not current and bool(a.get('signed')))
+        self.verify_selected.setEnabled(pending in (None,self.selected))
         key=(self.selected,self.page)
         signature=(key,current,a,self.busy,pending,self.tasks if current and self.page==0 else None,
                    self.data.get('jobs') if self.page==2 else None,self.selected in self.expanded)

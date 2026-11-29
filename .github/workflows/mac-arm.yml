@@ -46,7 +46,7 @@ jobs:
         run: |
           bundle='dist/Codex Desk.app'
           binary="$bundle/Contents/MacOS/DeskHost"
-          lipo -verify_arch arm64 "$binary"
+          lipo "$binary" -verify_arch arm64
           codesign --verify --deep --strict "$bundle"
           "$binary" >build/launch.log 2>&1 &
           pid=$!
