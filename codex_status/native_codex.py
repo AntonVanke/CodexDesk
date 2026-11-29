@@ -1,0 +1,165 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import xml.etree.ElementTree as ET
+from functools import cache
+import psutil
+
+
+@cache
+def desktop_paths():
+    command = "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1) | Select-Object InstallLocation,PackageFamilyName | ConvertTo-Json -Compress"
+    result = subprocess.check_output(['powershell.exe', '-NoProfile', '-Command', command],
+                                     creationflags=subprocess.CREATE_NO_WINDOW, timeout=12)
+    if not result.strip():
+        raise RuntimeError('请先安装 Codex 桌面版')
+    package = json.loads(result)
+    root = Path(package['InstallLocation'])
+    app = next(x for x in ET.parse(root/'AppxManifest.xml').iter() if x.tag.endswith('}Application') and x.get('Id') == 'App')
+    return root/'app/resources/codex.exe', root/app.get('Executable'), package['PackageFamilyName']+'!App'
+
+
+async def close_desktop():
+    _, executable, _ = await asyncio.to_thread(desktop_paths)
+    targets = [p.pid for p in psutil.process_iter(['exe', 'cmdline'])
+               if p.info['exe'] and Path(p.info['exe']) == executable and
+               not any(a.startswith('--type=') for a in (p.info['cmdline'] or []))]
+    for pid in targets:
+        await asyncio.to_thread(close_process, pid)
+
+
+def close_process(pid):
+    import ctypes
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    manager=ctypes.WinDLL('rstrtmgr')
+    class Instance(ctypes.Structure):
+        _fields_=[('pid',wintypes.DWORD),('started',wintypes.FILETIME)]
+    kernel.OpenProcess.restype=wintypes.HANDLE
+    handle=kernel.OpenProcess(0x1000,False,pid)
+    if not handle:
+        if not psutil.pid_exists(pid):return
+        raise ctypes.WinError(ctypes.get_last_error())
+    instance=Instance(pid)
+    try:
+        times=[wintypes.FILETIME() for _ in range(3)]
+        if not kernel.GetProcessTimes(wintypes.HANDLE(handle),ctypes.byref(instance.started),
+                                      *(ctypes.byref(t) for t in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+    session=wintypes.DWORD()
+    def check(code):
+        if code:raise ctypes.WinError(code)
+    check(manager.RmStartSession(ctypes.byref(session),0,ctypes.create_unicode_buffer(33)))
+    try:
+        check(manager.RmRegisterResources(session,0,None,1,ctypes.byref(instance),0,None))
+        check(manager.RmShutdown(session,0,None))
+    finally:
+        manager.RmEndSession(session)
+    if psutil.pid_exists(pid):
+        psutil.Process(pid).wait(timeout=12)
+
+
+
+async def open_desktop():
+    _, _, appid = await asyncio.to_thread(desktop_paths)
+    os.startfile('shell:AppsFolder\\'+appid)
+
+
+class RPCError(RuntimeError):
+    pass
+
+
+class RPC:
+    def __init__(self, on_request=None):
+        self.on_request = on_request
+        self.seq = 0
+        self.pending = {}
+        self.logins = {}
+
+    async def __aenter__(self):
+        exe, _, _ = await asyncio.to_thread(desktop_paths)
+        self.proc = await asyncio.create_subprocess_exec(str(exe), 'app-server', '--stdio',
+            creationflags=subprocess.CREATE_NO_WINDOW, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=64*1024*1024)
+        self.reader = asyncio.create_task(self.read())
+        try:
+            await self.call('initialize', {'clientInfo': {'name':'codex_desk','version':'2.0.0'},
+                                           'capabilities': {'experimentalApi': True}})
+            await self.send({'method':'initialized'})
+        except BaseException:
+            await self.__aexit__(None,None,None)
+            raise
+        return self
+
+    async def __aexit__(self, *args):
+        self.proc.stdin.close()
+        try:
+            await asyncio.wait_for(self.proc.wait(), 3)
+        except TimeoutError:
+            self.proc.kill()
+            await self.proc.wait()
+        await self.reader
+
+    async def send(self, data):
+        self.proc.stdin.write(json.dumps(data,ensure_ascii=False).encode()+b'\n')
+        await self.proc.stdin.drain()
+
+    async def read(self):
+        try:
+            while line := await self.proc.stdout.readline():
+                msg = json.loads(line)
+                if 'method' in msg:
+                    if 'id' in msg:
+                        if self.on_request:
+                            self.on_request(self,msg)
+                        else:
+                            await self.send({'id':msg['id'],'error':{'code':-32601,'message':'No interactive client'}})
+                    elif msg['method']=='account/login/completed':
+                        params=msg['params']
+                        self.logins[params.get('loginId')]=params
+                elif (future := self.pending.get(msg.get('id'))) is not None and not future.done():
+                    if 'error' in msg:
+                        future.set_exception(RPCError(msg['error']['message']))
+                    else:
+                        future.set_result(msg['result'])
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionError('Codex 接口已关闭'))
+
+    async def call(self, method, params=None):
+        self.seq += 1
+        number = self.seq
+        future = self.pending[number] = asyncio.get_running_loop().create_future()
+        try:
+            await self.send({'id':number,'method':method,'params':params or {}})
+            return await asyncio.wait_for(future,45)
+        finally:
+            self.pending.pop(number,None)
+
+    async def pages(self, method, **params):
+        rows, cursor = [], None
+        while True:
+            page = await self.call(method,dict(params,limit=100,cursor=cursor))
+            rows.extend(page['data'])
+            cursor = page.get('nextCursor')
+            if not cursor:
+                return rows
+
+    async def login(self, result):
+        from urllib.parse import urlsplit
+        url=result['auth_url']
+        if urlsplit(url).scheme!='https':
+            raise ValueError('登录地址必须使用 HTTPS')
+        os.startfile(url)
+        async with asyncio.timeout(300):
+            while result['login_id'] not in self.logins:
+                await asyncio.sleep(.25)
+        reply=self.logins.pop(result['login_id'])
+        if not reply['success']:
+            raise RuntimeError(reply.get('error') or '登录未完成')
+

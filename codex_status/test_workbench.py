@@ -1,0 +1,116 @@
+"""Exercise the account boundaries and switch journal without closing a user's desktop."""
+import copy
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+from pathlib import Path
+
+from workspace import Workspace
+
+
+class Accounts:
+    def __init__(self, root):
+        self.active='A'
+        self.root=str(root)
+        self.projects={'A':[{'id':'p','name':'工作目录','roots':[{'path':self.root}]}],'B':[]}
+        self.threads={'A':{},'B':{}}
+        for name in ('running','approval'):
+            self.threads['A'][name]={'id':name,'cwd':self.root,'projectId':'p','name':name,
+                'status':{'type':'active','activeFlags':['waitingOnApproval'] if name=='approval' else []}}
+        self.turns=[]
+        self.fail_after_send=False
+
+    async def __aenter__(self):return self
+    async def __aexit__(self,*args):pass
+
+    async def pages(self,method,**params):
+        if method=='project/list':return copy.deepcopy(self.projects[self.active])
+        if method=='thread/loaded/list':return []
+        assert method=='thread/list' and params['currentAccountOnly']
+        return copy.deepcopy(list(self.threads[self.active].values()))
+
+    async def call(self,method,params=None):
+        p=params or {};actor=self.active;threads=self.threads[actor]
+        if method=='accountSession/list':
+            return {'activeSessionId':actor,'sessions':[{'sessionId':x,'userId':x,'displayName':x,'selectedWorkspaceAccountId':x,
+                'workspaces':[{'accountId':x,'kind':'personal'}]} for x in ('A','B')]}
+        if method=='account/read':return {'account':{'planType':'pro'},'userId':actor,'workspaceRouting':{'chatgptAccountId':actor}}
+        if method=='account/rateLimits/read':
+            return {'accountId':actor,'rateLimits':{'primary':{'usedPercent':12 if actor=='A' else 60,'resetsAt':2000000000,'windowDurationMins':300}},
+                    'rateLimitResetCredits':{'availableCount':1,'credits':[{'title':'测试','status':'available'}]}}
+        if method=='accountSession/switch':self.active=p['sessionId'];return {}
+        if method=='project/import':
+            project={'id':'new-project','roots':p['roots'],'name':p['name']}
+            self.projects[actor].append(project);return {'project':project}
+        if method=='thread/list':return {'data':[t for t in threads.values() if t['id'] in p['includedThreadIds']]}
+        if method=='thread/goal/get':return {'goal':None}
+        if method=='thread/turns/list':
+            tid=p['threadId']
+            return {'data':[{'id':'turn','status':'inProgress','items':[{'type':'userMessage','content':[{'type':'text','text':'继续开发'}]}]+
+                [{'type':'userMessage','clientId':m,'content':[]} for t,m in self.turns if t==tid]}]}
+        if method=='thread/start':
+            tid='new-'+str(len(threads));t=threads[tid]={'id':tid,'name':tid,'cwd':self.root,'status':{'type':'idle'},'turns':[]}
+            return {'thread':t}
+        if method=='thread/name/set':return {}
+        if method=='thread/metadata/update':
+            threads[p['threadId']]['projectId']=p['projectId'];return {}
+        if method=='thread/resume':return {'thread':threads[p['threadId']]}
+        if method=='turn/start':
+            self.turns.append((p['threadId'],p['clientUserMessageId']))
+            if self.fail_after_send:
+                self.fail_after_send=False
+                raise ConnectionError('响应中断')
+            return {'turn':{'id':'new-turn'}}
+        raise AssertionError(method)
+
+
+class SwitchingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name);self.rpc=Accounts(self.root)
+        for name,mock in [('RPC',lambda _:self.rpc),('close_desktop',AsyncMock()),('open_desktop',AsyncMock())]:
+            p=patch('workspace.'+name,mock);p.start();self.addCleanup(p.stop)
+        self.desk=self.reopen()
+        for name in ('B','A'):
+            self.rpc.active=name
+            await self.desk.refresh(self.rpc,True)
+            await self.desk.configure(name+'/'+name,'team','2028-01-01')
+
+    def reopen(self):
+        return Workspace(self.root,lambda _:None,lambda _:None,None)
+
+    async def test_round_trip_with_unacknowledged_turn(self):
+        self.rpc.fail_after_send=True
+        with self.assertRaises(ConnectionError):await self.desk.switch(self.rpc,'B/B')
+        self.desk=self.reopen()
+        await self.desk.switch(self.rpc,'B/B')
+        a,b=self.desk.state['jobs'][0]['items']
+        self.assertEqual((a['status'],b['status']),('resumed','waiting'))
+        self.assertEqual(len(self.rpc.turns),1)
+        self.assertEqual(len(self.rpc.projects['B']),1)
+        await self.desk.projects(self.rpc)
+        self.assertEqual(len(self.rpc.projects['B']),1)
+        await self.desk.answer(self.rpc,b['messageId'],'已核对，请继续')
+        self.assertEqual(len(self.rpc.turns),2)
+        await self.desk.switch(self.rpc,'A/A')
+        self.assertEqual(self.rpc.active,'A')
+        self.assertEqual([self.desk.state['accounts'][k]['windows'][0]['remaining'] for k in ('A/A','B/B')],[88,40])
+
+    async def test_private_account_keeps_work_at_source(self):
+        await self.desk.configure('B/B','','')
+        await self.desk.switch(self.rpc,'B/B')
+        self.assertEqual(self.rpc.turns,[])
+        self.assertEqual(self.rpc.projects['B'],[])
+        self.assertEqual(self.desk.view()['jobs'],[])
+        await self.desk.switch(self.rpc,'A/A')
+        self.assertTrue(all(i['recipient']=='A/A' for i in self.desk.state['jobs'][0]['items']))
+
+    async def test_invalid_session_never_closes_desktop(self):
+        import workspace
+        with self.assertRaisesRegex(RuntimeError,'登录'):await self.desk.switch(self.rpc,'expired')
+        workspace.close_desktop.assert_not_awaited()
+        self.assertEqual(self.rpc.active,'A')
+
+
+if __name__=='__main__':unittest.main()
+

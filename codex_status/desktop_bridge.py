@@ -2,17 +2,20 @@ import asyncio
 from contextlib import suppress
 import threading
 import time
+import os
+import uuid
 import struct
 
 from bleak import BleakClient, BleakScanner
 from winrt.windows.devices.bluetooth import BluetoothLEDevice, BluetoothAddressType, BluetoothLEPreferredConnectionParameters
-from send_usage import read_usage_async, PACKET, CHARACTERISTIC
+from send_usage import PACKET, CHARACTERISTIC
 from upgrade import upload_firmware, REVISION
 from pathlib import Path
 from datetime import datetime
 from codex_tasks import CodexTasks
 from task_screen import TaskCarousel, pack_bitmap, render_model
-from account import read_account
+from workspace import Workspace
+from native_codex import RPC, open_desktop
 from pair_device import pair_with_pin, unpair
 from version import version_tuple
 
@@ -41,6 +44,66 @@ class DesktopBridge:
         self.sent_profile = None
         self.sent_model = None
         self.sent_alerts = None
+        self.desk=Workspace(Path(os.environ['LOCALAPPDATA'])/'CodexDesk', self.events.workspace.emit,
+            self.events.stage.emit,self.server_request)
+        self.desk.current_tasks=lambda profile:CodexTasks().snapshot({'id':profile['workspace'],'user_id':profile['user']})['tasks']
+        self.pending_requests={}
+
+    def server_request(self,rpc,message):
+        token=uuid.uuid4().hex
+        self.pending_requests[token]=(rpc,message['id'])
+        self.events.request.emit(token,message['method'],message.get('params') or {})
+
+    def reply(self,token,result):
+        async def send():
+            rpc,number=self.pending_requests.pop(token)
+            await rpc.send({'id':number,**result})
+        asyncio.run_coroutine_threadsafe(send(),self.loop)
+
+    def desk_action(self,action,args=None):
+        asyncio.run_coroutine_threadsafe(self.handle_action(action,args),self.loop)
+
+    async def handle_action(self,action,args):
+        async with self.desk.lock:
+            self.events.working.emit(True)
+            try:
+                if action=='configure':
+                    await self.desk.configure(*args)
+                elif action=='open':
+                    os.startfile('codex://threads/'+str(uuid.UUID(args)))
+                elif action=='login':
+                    await open_desktop()
+                else:
+                    async with RPC() as rpc:
+                        if action=='switch':
+                            await self.desk.switch(rpc,args)
+                        elif action=='cancel':
+                            await self.desk.cancel(rpc)
+                        elif action=='answer':
+                            await self.desk.answer(rpc,*args)
+                        elif action=='projects':
+                            await self.desk.projects(rpc)
+                        else:
+                            await self.desk.refresh(rpc,record=action=='record')
+                    self.publish_quota()
+                self.events.stage.emit({'projects':'项目清单已同步','switch':'账号切换完成','record':'当前账号已记录',
+                                        'configure':'账号设置已保存','refresh':'账号清单已更新'}.get(action,''))
+            except Exception as error:
+                self.events.stage.emit(str(error))
+            finally:
+                self.desk.emit()
+                self.events.working.emit(False)
+
+    def publish_quota(self):
+        row=self.desk.live or {}
+        windows=[w for w in row.get('windows',[]) if w['bucket']=='codex' and w['reset'] and w['minutes']]
+        if windows and self.account and row['workspace']==self.account['id'] and row['user']==self.account['user_id']:
+            window=max(windows,key=lambda w:w['minutes'])
+            self.quota_checked=row['updated']
+            self.quota=dict(identity=self.desk.active,remaining=window['remaining'],reset=window['reset'],window_minutes=window['minutes'],
+                            resets=row.get('available'),plan=row.get('plan') or '',synced_at=row['updated'],address=self.address)
+            self.events.updated.emit(self.quota)
+            self.wake.set()
 
     def set_profile(self, profile):
         def update():
@@ -143,7 +206,8 @@ class DesktopBridge:
 
     async def observe(self):
         while True:
-            account = await asyncio.to_thread(read_account)
+            row=self.desk.live
+            account={'id':row['workspace'],'user_id':row['user'],'name':row['name'],'email':row['email']} if row else None
             if account != self.account:
                 self.account = account
                 self.tasks = CodexTasks()
@@ -155,11 +219,15 @@ class DesktopBridge:
                 self.quota_checked = 0
                 self.events.tasks.emit(self.snapshot)
                 self.events.account.emit(account)
+                self.publish_quota()
                 if self.client and self.client.is_connected and not self.upgrading:
                     async with self.io:
                         await self.client.write_gatt_char(CHARACTERISTIC,b'CC',response=True)
                 self.wake.set()
-            snapshot = await asyncio.to_thread(self.tasks.snapshot, account)
+            snapshot = (await asyncio.to_thread(self.tasks.snapshot, account) if account else
+                        {'tasks': [], 'running': 0, 'waiting': 0, 'unread': 0})
+            if (self.desk.live or {}).get('workspace')!=(account or {}).get('id') or (self.desk.live or {}).get('user')!=(account or {}).get('user_id'):
+                continue
             if snapshot != self.snapshot:
                 before = {t['id'] for t in self.snapshot['tasks'] if t['active']}
                 after = {t['id'] for t in snapshot['tasks'] if t['active']}
@@ -177,39 +245,36 @@ class DesktopBridge:
                     window = max(windows,key=lambda w:w['window_minutes'])
                     self.quota = {'remaining': round(100-window['used_percent']), 'reset': window['resets_at'],
                         'window_minutes': window['window_minutes'], 'resets': self.quota['resets'] if self.quota else None,
-                        'plan': bucket.get('plan_type') or '', 'synced_at': time.time(), 'address': self.address}
+                        'identity':self.desk.active,'plan': bucket.get('plan_type') or '', 'synced_at': time.time(), 'address': self.address}
                     self.quota_checked = datetime.fromisoformat(stamp).timestamp()
+                    self.desk.update_window(self.desk.active,self.quota)
                     self.events.updated.emit(self.quota)
                     self.wake.set()
             await asyncio.sleep(0.5)
 
     async def collect_usage(self):
+        self.desk.emit()
+        self.usage_wake.set()
+        next_detail=0
         while True:
-            delay = self.quota['reset']-time.time() if self.quota and self.quota['reset']>time.time() else None
             try:
-                await asyncio.wait_for(self.usage_wake.wait(),timeout=max(0,delay) if delay is not None else None)
-            except asyncio.TimeoutError:
+                await asyncio.wait_for(self.usage_wake.wait(),timeout=30)
+            except TimeoutError:
                 pass
+            requested=self.usage_wake.is_set()
             self.usage_wake.clear()
             manual,self.manual_requested=self.manual_requested,False
-            if not self.account:
-                if manual:self.events.busy.emit(False)
-                continue
             if manual:self.events.busy.emit(True)
             try:
-                account=self.account
-                window,resets=await read_usage_async()
-                if account!=self.account or account!=read_account():
-                    self.usage_wake.set()
-                    continue
-                self.quota_checked=time.time()
-                self.quota={'remaining':round(window['remainingPercent']),'reset':int(window['resetsAt']),
-                    'window_minutes':window['windowDurationMins'],'resets':resets,'plan':window['plan'],
-                    'synced_at':time.time(),'address':self.address}
-                self.events.updated.emit(self.quota)
-                self.wake.set()
+                async with self.desk.lock:
+                    detail=requested or time.monotonic()>=next_detail
+                    async with RPC() as rpc:
+                        await self.desk.refresh(rpc,detail=detail)
+                    if detail:
+                        next_detail=time.monotonic()+300
+                        self.publish_quota()
             except Exception as error:
-                self.events.error.emit('额度读取未完成',str(error))
+                self.events.stage.emit(str(error))
             finally:
                 if manual:self.events.busy.emit(False)
 
@@ -429,6 +494,7 @@ class DesktopBridge:
             await self.usage_reader
         with suppress(asyncio.CancelledError):
             await self.task
+        await self.desk.stop_runner()
         pending=[task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
         for task in pending:
             task.cancel()

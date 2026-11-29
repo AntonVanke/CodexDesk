@@ -2,6 +2,7 @@ import json
 import re
 from pathlib import Path
 import sqlite3
+import time
 
 import psutil
 from account import CODEX_HOME, read_account
@@ -121,6 +122,8 @@ class CodexTasks:
         self.home = CODEX_HOME
         self.rollouts = {}
         self.epoch = None
+        self.server_check=0
+        self.servers=[]
         self.speed_tiers = {}
         catalog = self.home/'models_cache.json'
         if catalog.exists():
@@ -135,9 +138,16 @@ class CodexTasks:
         empty = {'tasks': [], 'running': 0, 'waiting': 0, 'unread': 0}
         if not account or not (self.home/'thread_history_1.sqlite').exists():
             return empty
-        servers = [process.info['create_time'] for process in psutil.process_iter(['name','cmdline','create_time'])
-            if process.info['name'] == 'codex.exe'
-            and 'app-server' in (process.info['cmdline'] or [])]
+        if time.monotonic()>=self.server_check:
+            self.servers=[]
+            for process in psutil.process_iter(['name']):
+                if (process.info['name'] or '').lower()=='codex.exe':
+                    try:
+                        if 'app-server' in process.cmdline():self.servers.append(process.create_time())
+                    except (psutil.AccessDenied,psutil.NoSuchProcess):
+                        continue
+            self.server_check=time.monotonic()+5
+        servers=self.servers
         epoch = min(servers) if servers else float('inf')
         if epoch != self.epoch:
             self.rollouts.clear()
@@ -159,11 +169,11 @@ class CodexTasks:
                 LEFT JOIN meta.thread_read_receipts r ON r.thread_id=m.id
                 WHERE m.archived=0 AND (t.started_at>=? OR r.first_unread_turn IS NOT NULL
                     OR m.id IN (SELECT value FROM json_each(?)))
-                  AND (m.creator_account_id=? OR (m.creator_account_id IS NULL AND t.started_at>=? AND t.status='inProgress'))
+                  AND m.creator_account_id=? AND (m.creator_user_id IS NULL OR m.creator_user_id=?)
                   AND (t.turn_id IS NULL OR t.rollout_ordinal=(SELECT MAX(x.rollout_ordinal) FROM thread_turns x WHERE x.thread_id=m.id))
                   AND m.attached_thread_parent_id IS NULL
                 ORDER BY t.started_at DESC
-            ''', (epoch, json.dumps(list(goals)), account['id'], epoch)).fetchall()
+            ''', (epoch, json.dumps(list(goals)), account['id'], account.get('user_id'))).fetchall()
         tasks = []
         for row in rows:
             goal = goals.get(row['id'])
@@ -171,7 +181,7 @@ class CodexTasks:
             questions = []
             activity = '有新消息'
             rollout = None
-            if row['turn_id']:
+            if row['turn_id'] and row['rollout_path'] and Path(row['rollout_path']).is_file():
                 key = (row['id'], row['turn_id'])
                 if key not in self.rollouts:
                     self.rollouts[key] = Rollout(row['rollout_path'], row['start_offset'] or 0, self.speed_tiers)
@@ -189,6 +199,7 @@ class CodexTasks:
                               'activity': ('待确认计划' if questions[0].get('kind')=='plan' else '待回答') if questions else activity,
                               'active': active, 'unread': row['unread'], 'questions': questions,
                               'completed_unread': row['status']=='completed' and row['unread'] and not questions and not goal,
+                              'unsettled': bool(rollout and rollout.calls and active),
                               'mode': mode, 'goal_status': goal['status'] if goal else None,
                               'model': (rollout.model if rollout else None) or row['model'],
                               'effort': (rollout.effort if rollout else None) or row['reasoning_effort'],

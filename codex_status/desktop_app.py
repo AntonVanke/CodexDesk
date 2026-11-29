@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QMenu, QFileDialog, QDialog, QLineEdit, QSlider,
 )
 from desktop_bridge import DesktopBridge
-from account import read_account
+from workbench_ui import Workbench
+from PySide6.QtWidgets import QInputDialog, QMessageBox
 from release_check import ReleaseCheck
 from version import APP_VERSION, FIRMWARE_VERSION, version_tuple
 
@@ -23,6 +24,10 @@ ASSETS = (Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(__file__).
 
 
 class Events(QObject):
+    workspace = Signal(object)
+    stage = Signal(str)
+    working = Signal(bool)
+    request = Signal(str,str,object)
     ready = Signal()
     connection = Signal(str, str)
     busy = Signal(bool)
@@ -40,11 +45,6 @@ class Events(QObject):
     paired = Signal(str,str)
     contact = Signal(float)
     stopped = Signal()
-
-
-def account_name():
-    account=read_account()
-    return account['name'] if account else '未登录'
 
 
 def app_icon():
@@ -155,16 +155,17 @@ class Window(QWidget):
         self.setWindowIcon(icon)
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(430)
+        self.setMinimumSize(790,540)
+        self.resize(900,640)
         self.settings = QSettings('CodexDesk', 'Desktop')
         self.startup = QSettings(r'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', QSettings.Format.NativeFormat)
         self.address = self.settings.value('device/address', '')
         self.device_name = self.settings.value('device/name', 'CodexDesk')
         self.device_id = self.settings.value('device/id', '')
-        self.username = self.settings.value('screen/username',account_name())
+        self.username = self.settings.value('screen/username','Codex')
         self.name_mode = int(self.settings.value('screen/name_mode',0))
-        self.current_account = read_account()
-        if self.name_mode==0:self.username=account_name()
+        self.current_account = None
+        if self.name_mode==0:self.username='Codex'
         self.screen_theme = int(self.settings.value('screen/theme',2))
         self.brightness = int(self.settings.value('screen/brightness',100))
         self.screen_accent = int(self.settings.value('screen/accent',0))
@@ -183,6 +184,11 @@ class Window(QWidget):
         self.build_ui()
         self.events = Events()
         self.bridge = DesktopBridge(self.events, self.address, self.screen_profile())
+        self.events.workspace.connect(self.home.show_state)
+        self.events.stage.connect(self.operation_status)
+        self.events.working.connect(self.operation_busy)
+        self.events.request.connect(self.native_request)
+        self.home.action.connect(self.bridge.desk_action)
         self.events.ready.connect(self.ready)
         self.events.connection.connect(self.connection_changed)
         self.events.busy.connect(self.set_busy)
@@ -192,7 +198,7 @@ class Window(QWidget):
         self.events.firmware.connect(self.firmware_changed)
         self.events.upgrade_progress.connect(self.upgrade_progress)
         self.events.upgrade_done.connect(self.upgrade_done)
-        self.events.profile_applied.connect(lambda:self.set_status('屏幕样式已发送','success'))
+        self.events.profile_applied.connect(lambda:self.device_address.setToolTip('屏幕样式已发送'))
         self.events.tasks.connect(self.update_tasks)
         self.events.account.connect(self.account_changed)
         self.events.paired.connect(self.paired)
@@ -205,7 +211,7 @@ class Window(QWidget):
         self.startup_check.toggled.connect(self.change_startup)
         self.sync_button.clicked.connect(self.manual_sync)
         self.tray = QSystemTrayIcon(icon, self)
-        self.tray.setToolTip('Codex Desk · 蓝牙用量屏幕')
+        self.tray.setToolTip('Codex Desk · 账号工作台')
         menu = QMenu()
         menu.addAction('打开 Codex Desk', self.restore)
         menu.addAction('手动同步', self.manual_sync)
@@ -249,7 +255,7 @@ class Window(QWidget):
         heading.addWidget(label('Codex Desk', 'title'))
         heading.addStretch()
         self.badge = label('准备连接', 'badge')
-        heading.addWidget(self.badge, alignment=Qt.AlignmentFlag.AlignTop)
+        self.badge.hide()
         self.settings_button=QPushButton('\ue713')
         self.settings_button.setObjectName('settingsControl')
         self.settings_button.setFixedSize(27,28)
@@ -265,51 +271,8 @@ class Window(QWidget):
             heading.addWidget(button,alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(heading)
 
-        hero = QFrame()
-        hero.setObjectName('hero')
-        card = QVBoxLayout(hero)
-        card.setContentsMargins(21, 17, 21, 17)
-        card.setSpacing(8)
-        account_row=QHBoxLayout()
-        self.account_label=label(account_name(),'section')
-        account_row.addWidget(self.account_label);account_row.addStretch()
-        self.period = label('剩余额度', 'muted')
-        account_row.addWidget(self.period);card.addLayout(account_row)
-        value_row = QHBoxLayout()
-        value_row.setSpacing(5)
-        self.quota = label('—', 'quota')
-        value_row.addWidget(self.quota)
-        value_row.addWidget(label('%', 'percent'), alignment=Qt.AlignmentFlag.AlignBottom)
-        value_row.addStretch()
-        self.until_reset = label('', 'muted')
-        self.until_reset.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        value_row.addWidget(self.until_reset)
-        card.addLayout(value_row)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(6)
-        card.addWidget(self.progress)
-        card.addSpacing(5)
-        reset_row = QHBoxLayout()
-        reset_text = QVBoxLayout()
-        reset_text.setSpacing(3)
-        reset_text.addWidget(label('下次重置 · 北京时间', 'muted'))
-        self.reset_label = label('—', 'reset')
-        reset_text.addWidget(self.reset_label)
-        reset_row.addLayout(reset_text)
-        reset_row.addStretch()
-        self.resets_label = label('', 'muted')
-        reset_row.addWidget(self.resets_label, alignment=Qt.AlignmentFlag.AlignBottom)
-        card.addLayout(reset_row)
-        layout.addWidget(hero)
-
-        self.task_summary=label('','subtitle')
-        self.task_summary.setTextFormat(Qt.TextFormat.RichText)
-        self.task_summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.task_summary)
-
+        self.home=Workbench()
+        layout.addWidget(self.home,1)
         self.pair_card=QFrame()
         self.pair_card.setObjectName('pairing')
         pairing=QVBoxLayout(self.pair_card)
@@ -329,12 +292,12 @@ class Window(QWidget):
         device_row.addWidget(self.pair_input,1);device_row.addWidget(self.pair_button)
         pairing.addLayout(device_row)
         pairing.addWidget(label('输入屏幕二维码下方的配对码','muted'))
-        layout.addWidget(self.pair_card)
+
 
         self.sync_button = QPushButton('手动同步')
         self.sync_button.setObjectName('primary')
         self.sync_button.setEnabled(False)
-        layout.addWidget(self.sync_button)
+        self.sync_button.hide()
         self.status = label('', 'muted')
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.status)
@@ -351,6 +314,24 @@ class Window(QWidget):
         heading=QHBoxLayout();heading.addWidget(label('设置','title'));heading.addStretch()
         close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
         close.clicked.connect(self.preferences.reject);heading.addWidget(close);controls.addLayout(heading)
+        self.startup_check=QCheckBox('登录 Windows 时启动')
+        self.startup_check.setChecked(self.startup.contains('CodexDesk'))
+        controls.addWidget(self.startup_check)
+        self.sync_button.setText('刷新当前账号')
+        controls.addWidget(self.sync_button)
+        self.sync_button.show()
+        accessory=QPushButton('附件  ·  蓝牙小屏')
+        accessory.setCheckable(True)
+        controls.addWidget(accessory)
+        attachment=QWidget();attachment.hide()
+        controls.addWidget(attachment)
+        accessory.toggled.connect(attachment.setVisible)
+        accessory.toggled.connect(lambda _:self.preferences.adjustSize())
+        general=controls
+        controls=QVBoxLayout(attachment)
+        controls.setContentsMargins(0,0,0,0)
+        controls.addWidget(self.pair_card)
+        controls.addWidget(self.badge);self.badge.show()
         device=QHBoxLayout()
         self.bound_device=label('','section');device.addWidget(self.bound_device);device.addStretch()
         self.unpair_button=QPushButton('解除配对');self.unpair_button.setObjectName('unpair')
@@ -374,10 +355,7 @@ class Window(QWidget):
         speed_row.addWidget(self.brightness_slider)
         speed_row.addWidget(self.brightness_label)
         controls.addLayout(speed_row)
-        self.startup_check = QCheckBox('登录 Windows 时启动')
-        self.startup_check.setChecked(self.startup.contains('CodexDesk'))
         preferences_row=QHBoxLayout()
-        preferences_row.addWidget(self.startup_check)
         preferences_row.addStretch()
         self.style_button=QPushButton('屏幕样式')
         self.style_button.setEnabled(False)
@@ -397,6 +375,7 @@ class Window(QWidget):
         self.upgrade_button.setMenu(firmware_menu)
         firmware_row.addWidget(self.upgrade_button)
         controls.addLayout(firmware_row)
+        controls=general
         divider=QFrame();divider.setObjectName('divider');divider.setFixedHeight(1);controls.addWidget(divider)
         updates_row=QHBoxLayout()
         updates_row.addWidget(label('应用 v'+APP_VERSION,'section'));updates_row.addStretch()
@@ -409,6 +388,33 @@ class Window(QWidget):
         self.release_button.hide();controls.addWidget(self.release_button)
         self.refresh_pairing_ui()
 
+    def operation_busy(self,busy):
+        self.home.busy=busy
+        self.home.details()
+
+    def operation_status(self,text):
+        self.status.setText(text)
+
+    def native_request(self,token,method,params):
+        result=None
+        if method=='item/tool/requestUserInput':
+            answers={}
+            for q in params['questions']:
+                choices=[v['label'] for v in q.get('options') or []]
+                if choices:
+                    answer,ok=QInputDialog.getItem(self,'接续对话',q['question'],choices,0,True)
+                else:
+                    answer,ok=QInputDialog.getMultiLineText(self,'接续对话',q['question'])
+                if not ok:break
+                answers[q['id']]={'answers':[answer]}
+            if len(answers)==len(params['questions']):result={'answers':answers}
+        elif method in ('item/commandExecution/requestApproval','item/fileChange/requestApproval'):
+            text='\n'.join(str(params[k]) for k in ('threadId','cwd','command','grantRoot','reason') if params.get(k))
+            consent=QMessageBox.question(self,'批准本次操作',text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+            result={'decision':'accept' if consent==QMessageBox.StandardButton.Yes else 'decline'}
+        self.bridge.reply(token,{'result':result} if result is not None else
+            {'error':{'code':-32601,'message':'未在此客户端处理该请求'}})
+
     def open_settings(self):
         self.preferences.adjustSize()
         self.preferences.move(self.geometry().center()-self.preferences.rect().center())
@@ -420,7 +426,7 @@ class Window(QWidget):
         self.pair_card.setVisible(not bool(self.address))
         self.bound_device.setText('CodexDesk · '+self.device_id if self.address else '未配对屏幕')
         self.unpair_button.setEnabled(bool(self.address) and not self.upgrading)
-        self.setFixedHeight(500 if self.address else 640)
+
 
     def ready(self):
         self.pair_button.setEnabled(True)
@@ -490,7 +496,7 @@ class Window(QWidget):
         layout.addSpacing(4);layout.addWidget(apply)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.name_mode=0 if follow.isChecked() else 1
-            self.username=account_name() if self.name_mode==0 else name.text()
+            self.username=(self.current_account or {}).get('name','Codex') if self.name_mode==0 else name.text()
             self.screen_theme=dialog.findChild(QComboBox,'screenTheme').currentIndex()
             self.screen_accent=dialog.findChild(QComboBox,'screenAccent').currentIndex()
             self.screen_layout=dialog.findChild(QComboBox,'screenLayout').currentIndex()
@@ -511,15 +517,14 @@ class Window(QWidget):
         self.refresh_state_colors()
 
     def update_tasks(self, data):
+        self.home.tasks=data['tasks']
+        if self.home.page==0 and self.home.selected==self.home.data['active']:self.home.details()
         self.task_counts={key:data[key] for key in ('running','waiting','unread')}
         self.refresh_state_colors()
 
     def refresh_state_colors(self):
         colors = {'success':'#81d6ae','waiting':'#ffc278','unread':'#91bdff','error':'#ff969e','muted':'#9aaa9f'} if self.dark else {
             'success':'#27815c','waiting':'#b4730b','unread':'#3475c6','error':'#c04450','muted':'#71827b'}
-        self.task_summary.setText('&nbsp;&nbsp; · &nbsp;&nbsp;'.join(
-            f'<span style="color:{colors[state]}">{title} {self.task_counts[key]}</span>'
-            for key,title,state in [('running','进行中','success'),('waiting','待回答','waiting'),('unread','未读','unread')]))
         state={'已连接':'success','正在连接':'unread','配对中':'unread','请升级固件':'waiting','升级中':'waiting'}.get(self.badge.text(),'muted')
         color=colors[state]
         self.badge.setStyleSheet(f'color:{color};background:rgba({QColor(color).red()},{QColor(color).green()},{QColor(color).blue()},24);')
@@ -533,11 +538,9 @@ class Window(QWidget):
     def account_changed(self, account):
         previous=self.current_account
         self.current_account=account
-        self.account_label.setText(account['name'] if account else '未登录 Codex')
         if previous!=account:
-            self.quota.setText('—');self.progress.setValue(0);self.reset_label.setText('—')
-            self.period.setText('剩余额度')
-            self.resets_label.setText('');self.until_reset.setText('');self.reset_at=0
+            self.reset_at=0
+            self.home.tasks=[]
         if self.name_mode==0:
             self.username=account['name'] if account else '未登录'
             self.bridge.set_profile(self.screen_profile())
@@ -575,23 +578,12 @@ class Window(QWidget):
 
     def set_busy(self, busy):
         self.sync_button.setEnabled(not busy and not self.upgrading and bool(self.current_account))
-        self.sync_button.setText('手动同步中…' if busy else '手动同步')
+        self.sync_button.setText('正在刷新…' if busy else '刷新当前账号')
 
     def update_quota(self, data):
         self.last_success = True
-        self.quota.setText(str(data['remaining']))
-        self.progress.setValue(data['remaining'])
-        remaining=data['remaining']
-        color='#23a973' if remaining>70 else '#d3a416' if remaining>=50 else '#e87c2d' if remaining>=20 else '#de4c55'
-        self.progress.setStyleSheet(f'QProgressBar::chunk {{ background: {color}; border-radius: 3px; }}')
-        period = '周额度' if data['window_minutes'] >= 10080 else '当前周期'
-        self.period.setText(f"{data['plan'].capitalize()} · {period}剩余")
-        self.reset_at = data['reset']
-        reset = datetime.fromtimestamp(self.reset_at, timezone(timedelta(hours=8)))
-        self.reset_label.setText(reset.strftime('%m月%d日  %H:%M'))
-        self.resets_label.setText('' if data['resets'] is None else f"剩余 {data['resets']} 次重置")
-        self.status.setToolTip('')
-        self.set_status('上次更新 '+datetime.fromtimestamp(data['synced_at']).strftime('%H:%M:%S'))
+        self.reset_at=data['reset']
+        reset=datetime.fromtimestamp(self.reset_at)
         self.tray.setToolTip(f"Codex Desk · 剩余 {data['remaining']}%\n{reset:%m月%d日 %H:%M} 重置")
         self.tick()
 
@@ -602,11 +594,6 @@ class Window(QWidget):
     def tick(self):
         if self.badge.text()=='已连接' and self.last_contact and time.time()-self.last_contact>=180:
             self.connection_changed('离线',self.address)
-        if self.reset_at:
-            left = max(0, int(self.reset_at - time.time()))
-            days, hours = left // 86400, left // 3600 % 24
-            self.until_reset.setText(f'{days} 天 {hours} 小时\n后重置' if days else f'{left//3600} 小时 {left//60%60} 分\n后重置')
-
     def upgrade_builtin(self):
         root=Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
         self.start_upgrade(root/'build'/'codex_status.img')
@@ -696,7 +683,7 @@ class Window(QWidget):
 
     def change_startup(self, enabled):
         if enabled:
-            command = [sys.executable, '--background'] if getattr(sys, 'frozen', False) else [
+            command = [os.environ.get('CODEXDESK_LAUNCHER',sys.executable), '--background'] if getattr(sys, 'frozen', False) else [
                 str(Path(sys.executable).with_name('pythonw.exe')), str(Path(__file__).resolve()), '--background']
             self.startup.setValue('CodexDesk', subprocess.list2cmdline(command))
         else:
@@ -748,18 +735,18 @@ def main():
     app.setStyle('Fusion')
     app.setStyleSheet(STYLE)
     app.setFont(QFont('Microsoft YaHei UI', 10))
-    server_name = 'CodexDesk-' + os.environ['USERNAME']
+    server_name = 'CodexDesk-2-' + os.environ['USERNAME']
     existing = QLocalSocket()
     existing.connectToServer(server_name)
     if existing.waitForConnected(200):
         existing.write(b'show')
         existing.waitForBytesWritten(200)
         return
+    server = QLocalServer()
+    if not server.listen(server_name):return
     icon = app_icon()
     app.setWindowIcon(icon)
     window = Window(icon)
-    server = QLocalServer()
-    server.listen(server_name)
     def activate():
         connection = server.nextPendingConnection()
         connection.disconnectFromServer()

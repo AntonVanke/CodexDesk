@@ -1,0 +1,433 @@
+import asyncio
+import copy
+from datetime import date
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+from native_codex import RPC, RPCError, close_desktop, open_desktop
+
+
+def roots_key(roots):
+    return tuple(sorted({os.path.normcase(os.path.abspath(r['path'])) for r in roots}))
+
+
+def membership(result):
+    profiles = {}
+    active = None
+    for session in result['sessions']:
+        for workspace in session['workspaces']:
+            wid = workspace['accountId']
+            key = (session.get('userId') or session['sessionId']) + '/' + wid
+            profiles[key] = dict(key=key, session=session['sessionId'], workspace=wid,
+                user=session.get('userId'), name=session.get('displayName') or session.get('email') or 'Codex',
+                email=session.get('email') or '', space=workspace.get('name') or ('个人空间' if workspace.get('kind')=='personal' else '工作区'))
+            if session['sessionId']==result['activeSessionId'] and wid==session.get('selectedWorkspaceAccountId'):
+                active=key
+    return active, profiles
+
+
+async def identities(rpc):
+    return membership(await rpc.call('accountSession/list',{'refreshWorkspaceMetadata':False}))
+
+
+async def quota_details(rpc, profile):
+    who=await rpc.call('account/read')
+    result=await rpc.call('account/rateLimits/read')
+    routed=(who.get('workspaceRouting') or {}).get('chatgptAccountId')
+    if any(value and value!=profile['workspace'] for value in (routed,result.get('accountId'))) or (
+            who.get('userId') and profile['user'] and who['userId']!=profile['user']):
+        raise RuntimeError('账号已变化，请重新刷新')
+    buckets=result.get('rateLimitsByLimitId') or {'codex':result.get('rateLimits') or {}}
+    windows=[]
+    for name,bucket in buckets.items():
+        for slot in ('primary','secondary'):
+            win=bucket.get(slot)
+            if win and win.get('usedPercent') is not None:
+                windows.append(dict(bucket=name, slot=slot, minutes=win.get('windowDurationMins'),
+                    remaining=round(100-win['usedPercent']), reset=win.get('resetsAt')))
+    cards=result.get('rateLimitResetCredits') or {}
+    return dict(plan=(who.get('account') or {}).get('planType'),windows=windows,
+                available=cards.get('availableCount'),credits=cards.get('credits') or [],updated=time.time())
+
+
+class Workspace:
+    def __init__(self, root, notify, progress, requests):
+        self.root=Path(root)
+        self.path=self.root/'workspace.json'
+        self.state=json.loads(self.path.read_bytes()) if self.path.exists() else {'accounts':{},'jobs':[]}
+        self.active=None
+        self.sessions={}
+        self.checked=False
+        self.live=None
+        self.notify=notify
+        self.progress=progress
+        self.requests=requests
+        self.lock=asyncio.Lock()
+        self.runner=None
+        self.current_tasks=lambda profile: []
+        self.runner_key=None
+
+    def save(self):
+        self.root.mkdir(parents=True,exist_ok=True)
+        tmp=self.path.with_suffix('.tmp')
+        with tmp.open('w',encoding='utf8') as f:
+            json.dump(self.state,f,ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,self.path)
+
+    def view(self):
+        accounts=copy.deepcopy(self.state['accounts'])
+        if self.active and self.live:
+            accounts.setdefault(self.active,{}).update(self.live)
+        for key,row in accounts.items():
+            row['recorded']=key in self.state['accounts']
+            row['signed']=key in self.sessions if self.checked else None
+        jobs=[{k:v for k,v in job.items() if k!='items'} | {'items':[
+            {k:v for k,v in item.items() if k in ('title','status','original','target','recipient','wait','reason','question','summary','messageId')}
+            for item in job['items']]} for job in self.state['jobs'] if job['source']==self.active or (job['target']==self.active and accounts.get(self.active,{}).get('group') and accounts[self.active]['group']==accounts.get(job['source'],{}).get('group'))]
+        return {'active':self.active,'accounts':accounts,'jobs':jobs,
+                'pending':next((j['target'] for j in self.state['jobs'] if not j.get('finished')),None)}
+
+    def update_window(self,key,detail):
+        if not key or key!=self.active or not self.live:return
+        for window in self.live.get('windows',[]):
+            if window['bucket']=='codex' and window['minutes']==detail['window_minutes']:
+                if (window['remaining'],window['reset'])==(detail['remaining'],detail['reset']):return
+                window.update(remaining=detail['remaining'],reset=detail['reset'])
+                self.live['updated']=detail['synced_at']
+                stored=self.state['accounts'].get(key)
+                if stored is not None:
+                    stored.update(windows=self.live['windows'],updated=self.live['updated'])
+                    self.save()
+                self.emit()
+                break
+
+    def emit(self):
+        self.notify(self.view())
+
+    async def refresh(self, rpc, record=False, detail=True):
+        active,sessions=await identities(rpc)
+        changed=active!=self.active
+        self.sessions=sessions
+        self.checked=True
+        self.active=active
+        self.live=(dict(sessions[active]) if changed or not self.live else self.live|sessions[active]) if active else None
+        if not active:
+            self.emit()
+            return
+        accounts=self.state['accounts']
+        if record:
+            accounts.setdefault(active,{})
+        for key in sessions.keys() & accounts.keys():
+            accounts[key].update(sessions[key])
+        if active in accounts:
+            accounts[active].update(self.live)
+            if changed or record:self.save()
+        self.emit()
+        if detail or changed:
+            quota=await quota_details(rpc,self.live)
+            if (await identities(rpc))[0]!=active:
+                raise RuntimeError('刷新期间账号已变化')
+            self.live.update(quota)
+            if active in accounts:
+                accounts[active].update(quota)
+                self.save()
+            self.emit()
+            if changed or record:
+                await self.projects(rpc)
+
+    async def owned_threads(self,rpc):
+        return {t['id']:t for t in await rpc.pages('thread/list',currentAccountOnly=True,archived=False)
+                if not t.get('attachedToThreadId')}
+
+    async def projects(self,rpc):
+        active=self.active
+        if not active or (await identities(rpc))[0]!=active:
+            raise RuntimeError('当前账号已变化')
+        row=self.state['accounts'].get(active,self.live)
+        projects=await rpc.pages('project/list')
+        owned=await self.owned_threads(rpc)
+        index={roots_key(p['roots']):p for p in projects if p.get('roots')}
+        changes=[]
+        group=row.get('group')
+        sources=[peer for key,peer in self.state['accounts'].items()
+                 if key==active or (group and peer.get('group')==group)]
+        for peer in sources:
+            for other in peer.get('projects',[]):
+                roots=other['roots']
+                ident=roots_key(roots)
+                if not ident or not all(Path(p).is_dir() for p in ident):
+                    continue
+                matches=[t for t in other.get('threads',[]) if t in owned]
+                if ident not in index:
+                    if (await identities(rpc))[0]!=active:raise RuntimeError('项目同步期间账号已变化')
+                    token=hashlib.sha256(json.dumps([active,ident]).encode()).hexdigest()
+                    res=await rpc.call('project/import',dict(idempotencyKey=token,name=other['name'],roots=roots,threads=[t for t in matches if not owned[t].get('projectId')]))
+                    index[ident]=res['project']
+                    changes.append('项目 · '+other['name'])
+                for tid in matches:
+                    thread=owned[tid]
+                    if not thread.get('projectId'):
+                        if (await identities(rpc))[0]!=active:raise RuntimeError('项目同步期间账号已变化')
+                        await rpc.call('thread/metadata/update',{'threadId':tid,'projectId':index[ident]['id']})
+                        thread['projectId']=index[ident]['id']
+                        changes.append('对话 · '+(thread.get('name') or tid))
+        catalog=[]
+        for ident,p in index.items():
+            catalog.append(dict(name=p['name'],id=p['id'],roots=p['roots'],threads=[
+                t['id'] for t in owned.values() if t.get('projectId')==p['id'] or
+                (not t.get('projectId') and os.path.normcase(os.path.abspath(t['cwd'])) in ident)]))
+        if (await identities(rpc))[0]!=active:
+            raise RuntimeError('项目读取期间账号已变化')
+        row['projects']=catalog
+        row['projectChanges']=changes
+        self.live.update(projects=catalog,projectChanges=changes)
+        if active in self.state['accounts']:
+            self.save()
+        self.emit()
+
+    async def configure(self,key,group,expiry):
+        if expiry:
+            date.fromisoformat(expiry)
+        row=self.state['accounts'][key]
+        row.update(group=group.strip(),expiry=expiry)
+        if self.active==key and self.live:
+            self.live.update(group=row['group'],expiry=expiry)
+        self.save()
+        self.emit()
+
+    async def capture(self,rpc,source):
+        owned=await self.owned_threads(rpc)
+        local={t['id']:t for t in await asyncio.to_thread(self.current_tasks,self.sessions[source]) if t['active'] or t.get('questions')}
+        if self.runner and self.runner_key==source:
+            loaded=await self.runner.pages('thread/loaded/list')
+            for tid in loaded:
+                if tid in owned:
+                    owned[tid]=(await self.runner.call('thread/read',{'threadId':tid}))['thread']
+        items=[]
+        for tid,t in owned.items():
+            flags=(t.get('status') or {}).get('activeFlags',[])
+            if tid not in local and (t.get('status') or {}).get('type')!='active':
+                continue
+            history=(await rpc.call('thread/turns/list',{'threadId':tid,'limit':3,'sortDirection':'desc','itemsView':'full'}))['data']
+            recent=history[0] if history else {}
+            info=local.get(tid,{})
+            questions=[q['text'] for q in info.get('questions',[])]
+            wait=bool(flags or questions)
+            notes=[]
+            unknown=bool(info.get('unsettled'))
+            for turn in reversed(history):
+                for item in turn.get('items',[]):
+                    kind=item['type']
+                    if kind=='userMessage':
+                        msg=' '.join(p.get('text','') for p in item['content'] if p['type']=='text')
+                        if msg and not msg.startswith(('<environment_context>', '# AGENTS.md','<permissions')):
+                            notes.append('用户请求：'+msg[:1800])
+                    elif kind in ('agentMessage','plan') and item.get('text'):
+                        notes.append('进展：'+item['text'][:1300])
+                    elif kind in ('commandExecution','fileChange','mcpToolCall','dynamicToolCall') and turn is recent:
+                        status=item.get('status')
+                        if status in ('inProgress','pending','running',None):
+                            unknown=True
+                        elif kind=='fileChange':
+                            notes.append('已记录的文件变更：'+', '.join(x.get('path','') for x in item.get('changes',[]))[:600])
+                        elif kind=='commandExecution':
+                            notes.append('已结束命令，退出码 '+str(item.get('exitCode')))
+            title=t.get('name') or t.get('preview') or info.get('title') or tid
+            goal=(await rpc.call('thread/goal/get',{'threadId':tid})).get('goal')
+            text='项目：'+t['cwd']+'\n任务：'+title[:400]
+            if goal:text+='\n目标：'+goal['objective'][:2000]
+            if notes:text+='\n'+'\n'.join(notes[-7:])
+            if questions:text+='\n待答：'+'；'.join(questions)
+            items.append(dict(original=tid,cwd=t['cwd'],title=title[:160],summary=text,
+                turn=recent.get('id'),wait=wait or unknown,question='；'.join(questions),
+                reason='等待确认外部操作结果' if unknown else '等待审批或回答' if wait else '',
+                status='saved',messageId=str(uuid.uuid4())))
+        return items
+
+    async def switch(self,rpc,key):
+        pending=next((j for j in self.state['jobs'] if not j.get('finished')),None)
+        source,profiles=await identities(rpc)
+        if pending:
+            if pending['target']!=key or source not in (key,pending['source']):
+                raise RuntimeError('请先完成上次账号切换')
+            job=pending
+        else:
+            if key==source:return
+            if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
+            if not source:raise RuntimeError('请先登录 Codex')
+            self.progress('保存对话')
+            await self.refresh(rpc,record=True,detail=False)
+            items=await self.capture(rpc,source)
+            job=dict(source=source,target=key,items=items,phase='saved',finished=False)
+            self.state['jobs'].append(job)
+            self.save()
+        if source!=key:
+            self.progress('切换账号')
+            await self.stop_runner()
+            await close_desktop()
+            try:
+                result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
+                                       accountId=profiles[key]['workspace'],allowBrowserLogin=True))
+                if 'auth_url' in result:await rpc.login(result)
+                if (await identities(rpc))[0]!=key:
+                    raise RuntimeError('Codex 未切换到目标账号')
+                job['phase']='switched'
+                self.save()
+            finally:
+                await open_desktop()
+        elif job['phase']!='opened':
+            await open_desktop()
+        job['phase']='opened'
+        self.save()
+        self.progress('恢复对话')
+        await self.refresh(rpc)
+        if not self.live.get('projects'):await self.projects(rpc)
+        group=self.state['accounts'][key].get('group')
+        for previous in self.state['jobs']:
+            same=previous['source']==key
+            shared=group and group==self.state['accounts'][previous['source']].get('group')
+            for item in previous['items']:
+                if item['status'] not in ('saved','held','starting','submitting','prepared'):
+                    continue
+                if not same and (not shared or previous['target']!=key):
+                    if previous is job:item['status']='held'
+                    continue
+                if item.get('recipient') and item['recipient']!=key:
+                    continue
+                await self.resume_item(rpc,key,item)
+        job.update(phase='done',finished=True)
+        self.save()
+        self.emit()
+
+    async def cancel(self,rpc):
+        job=next((j for j in self.state['jobs'] if not j.get('finished')),None)
+        if not job:return
+        for item in job['items']:
+            if item['status'] in ('saved','starting','submitting','prepared'):
+                item.update(status='review',reason='已结束交接，请在原对话核对进度')
+        job.update(phase='cancelled',finished=True)
+        self.save()
+        self.emit()
+
+    async def resume_item(self,rpc,key,item):
+        if (await identities(rpc))[0]!=key:raise RuntimeError('接续期间账号已变化')
+        if self.runner and self.runner_key!=key:await self.stop_runner()
+        if self.runner is None:
+            self.runner=await RPC(self.requests).__aenter__()
+            self.runner_key=key
+        run=self.runner
+        if (await identities(run))[0]!=key:
+            await self.stop_runner()
+            self.runner=run=await RPC(self.requests).__aenter__()
+            self.runner_key=key
+            if (await identities(run))[0]!=key:raise RuntimeError('接续进程的账号不匹配')
+        item['recipient']=key
+        new_thread=None
+        if not item.get('target'):
+            visible=await rpc.call('thread/list',{'includedThreadIds':[item['original']],'currentAccountOnly':True})
+            if not item.get('copy') and any(t['id']==item['original'] for t in visible['data']):
+                item['target']=item['original']
+            else:
+                if item['wait']:
+                    item['status']='waiting'
+                    self.save()
+                    return
+                if item['status']=='starting':
+                    item.update(status='review',reason='创建期间中断，请核对目标账号的对话')
+                    self.save()
+                    return
+                item['status']='starting'
+                self.save()
+                params={'cwd':item['cwd']}
+                for p in self.live.get('projects',[]):
+                    if os.path.normcase(os.path.abspath(item['cwd'])) in roots_key(p['roots']):
+                        params['projectId']=p['id']
+                        break
+                new_thread=(await run.call('thread/start',params))['thread']
+                item['target']=new_thread['id']
+            item['status']='prepared'
+            self.save()
+        tid=item['target']
+        if item['status']=='submitting':
+            turns=(await run.call('thread/turns/list',{'threadId':tid,'limit':4,'sortDirection':'desc','itemsView':'full'}))['data']
+            seen=any(i.get('clientId')==item['messageId'] for t in turns for i in t['items'])
+            item.update(status='resumed' if seen else 'review',reason='' if seen else '发送期间中断，请核对最后一轮')
+            self.save()
+            return
+        try:
+            thread=new_thread or (await run.call('thread/resume',{'threadId':tid}))['thread']
+        except RPCError as error:
+            if tid!=item['original'] or not any(word in str(error).lower() for word in ('not found','not authorized','forbidden','access denied','permission denied')):
+                raise
+            item.pop('target')
+            item['copy']=True
+            self.save()
+            return await self.resume_item(rpc,key,item)
+        if (thread.get('status') or {}).get('type')=='active':
+            item['status']='waiting' if item['wait'] else 'resumed'
+        elif item['wait']:
+            item['status']='waiting'
+        else:
+            recent=thread.get('turns') or []
+            if tid==item['original'] and recent and (recent[-1]['id']!=item['turn'] or recent[-1]['status']=='completed'):
+                item['status']='resumed'
+            else:
+                prompt='请从最后确认完成的位置继续当前任务，先核对工作区及外部操作结果。'
+                if tid!=item['original']:prompt+='\n\n'+item['summary']
+                item['status']='submitting'
+                self.save()
+                await run.call('turn/start',dict(threadId=tid,clientUserMessageId=item['messageId'],input=[{'type':'text','text':prompt}]))
+                item['status']='resumed'
+                self.save()
+                if tid!=item['original']:
+                    await run.call('thread/name/set',{'threadId':tid,'name':item['title']})
+        self.save()
+
+    async def answer(self,rpc,message_id,reply):
+        key,_=await identities(rpc)
+        if not key or key!=self.active:raise RuntimeError('请刷新当前账号')
+        accounts=self.state['accounts']
+        group=accounts[key].get('group')
+        item=next((i for j in reversed(self.state['jobs'])
+                   if j['source']==key or (group and accounts[j['source']].get('group')==group)
+                   for i in j['items'] if i.get('messageId')==message_id and
+                   i.get('recipient')==key and i['status'] in ('waiting','review')),None)
+        if not item:raise RuntimeError('这条交接记录不属于当前共享组')
+        if self.runner and self.runner_key!=key:await self.stop_runner()
+        if self.runner is None:
+            self.runner=await RPC(self.requests).__aenter__()
+            self.runner_key=key
+        if (await identities(self.runner))[0]!=key:raise RuntimeError('接续账号已改变')
+        tid=item.get('target')
+        if tid:
+            await self.runner.call('thread/resume',{'threadId':tid})
+        else:
+            project=next((p['id'] for p in self.live.get('projects',[]) if os.path.normcase(os.path.abspath(item['cwd'])) in roots_key(p['roots'])),None)
+            created=await self.runner.call('thread/start',{'cwd':item['cwd'],'projectId':project})
+            item['target']=tid=created['thread']['id']
+            self.save()
+        item['status']='submitting'
+        item['messageId']=str(uuid.uuid4())
+        self.save()
+        try:
+            await self.runner.call('turn/start',{'threadId':tid,'clientUserMessageId':item['messageId'],
+                'input':[{'type':'text','text':item['summary']+'\n用户答复：'+reply}]})
+        except BaseException:
+            item.update(status='review',reason='请核对答复是否已经送达')
+            self.save()
+            raise
+        item['status']='resumed'
+        self.save()
+
+    async def stop_runner(self):
+        if self.runner:
+            await self.runner.__aexit__(None,None,None)
+            self.runner=None
+            self.runner_key=None
+

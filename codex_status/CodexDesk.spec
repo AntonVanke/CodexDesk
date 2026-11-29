@@ -24,10 +24,9 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name='CodexDesk',
+    exclude_binaries=True,
+    name='DeskHost',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -42,3 +41,22 @@ exe = EXE(
     entitlements_file=None,
     icon=['app-icon.ico'],
 )
+
+import os, subprocess, zipfile
+from pathlib import Path
+
+collection = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='DeskRuntime')
+archive = Path(workpath)/'runtime.zip'
+runtime = Path(DISTPATH)/'DeskRuntime'
+with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=4) as bundle:
+    for file in runtime.rglob('*'):
+        if file.is_file():
+            bundle.write(file, file.relative_to(runtime))
+
+launcher = Path(DISTPATH)/'CodexDesk.exe'
+compiler = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+subprocess.run([str(compiler), '/nologo', '/target:winexe', '/platform:x64',
+                '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
+                '/r:System.Windows.Forms.dll', '/win32icon:'+str(Path(SPECPATH)/'app-icon.ico'),
+                '/resource:'+str(archive)+',runtime.zip', '/out:'+str(launcher),
+                str(Path(SPECPATH)/'Launcher.cs')], check=True)
