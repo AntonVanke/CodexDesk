@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from pathlib import Path
+from glass_material import GlassBackdrop, GlassSurface
 from PySide6.QtCore import Qt, Signal, QSize, QTimer
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
@@ -99,7 +100,7 @@ def subscription(row):
     return '查看订阅',''
 
 
-class Workbench(QWidget):
+class Workbench(GlassBackdrop):
     action=Signal(str,object)
 
     def __init__(self,parent=None):
@@ -114,9 +115,9 @@ class Workbench(QWidget):
         self.positions={}
         self.expanded=set()
         root=QHBoxLayout(self)
-        root.setContentsMargins(0,0,0,0)
-        root.setSpacing(0)
-        sidebar=QFrame()
+        root.setContentsMargins(12,12,12,12)
+        root.setSpacing(14)
+        sidebar=GlassSurface(self,21)
         sidebar.setObjectName('sidebar')
         sidebar.setFixedWidth(226)
         left=QVBoxLayout(sidebar)
@@ -151,14 +152,15 @@ class Workbench(QWidget):
         workspace=QFrame()
         workspace.setObjectName('workspacePanel')
         right=QVBoxLayout(workspace)
-        right.setContentsMargins(26,19,22,12)
-        right.setSpacing(8)
+        right.setContentsMargins(0,3,0,0)
+        right.setSpacing(7)
         root.addWidget(workspace,1)
         bar=QHBoxLayout()
         self.switch=QPushButton('切换账号')
         self.switch.setObjectName('primary')
         self.switch.clicked.connect(lambda:self.switch_to(self.selected))
         self.edit=QPushButton('管理')
+        self.edit.setObjectName('toolbarAction')
         self.edit.setProperty('hasMenu',True)
         menu=QMenu(self.edit)
         menu.aboutToShow.connect(lambda:self.fill_account_menu(menu,self.selected))
@@ -166,16 +168,15 @@ class Workbench(QWidget):
         self.name=ElidedLabel('账号工作台','title')
         title_row=QHBoxLayout()
         title_row.addWidget(self.name,1)
-        title_row.addWidget(self.switch)
-        title_row.addWidget(self.edit)
+        title_row.setContentsMargins(12,0,8,0)
         right.addLayout(title_row)
         self.identity=ElidedLabel('','muted')
+        self.identity.setContentsMargins(12,0,0,0)
         right.addWidget(self.identity)
-        right.addSpacing(6)
-        segments=QFrame()
+        segments=GlassSurface(self,19)
         segments.setObjectName('segments')
         group=QHBoxLayout(segments)
-        group.setContentsMargins(3,3,3,3)
+        group.setContentsMargins(5,4,5,4)
         group.setSpacing(2)
         self.tabs=[]
         for i,title in enumerate(('概览','项目','交接')):
@@ -185,18 +186,31 @@ class Workbench(QWidget):
             button.clicked.connect(lambda _,i=i:self.tab(i))
             group.addWidget(button)
             self.tabs.append(button)
+        self.action_divider=QFrame()
+        self.action_divider.setObjectName('toolbarDivider')
+        self.action_divider.setFixedSize(1,16)
+        group.addWidget(self.action_divider)
+        group.addWidget(self.switch)
+        group.addWidget(self.edit)
+        bar.setContentsMargins(10,2,0,4)
         bar.addWidget(segments)
         bar.addStretch()
         right.addLayout(bar)
+        sheet=QFrame()
+        sheet.setObjectName('readingPane')
+        right.addWidget(sheet,1)
+        reading=QVBoxLayout(sheet)
+        reading.setContentsMargins(16,11,12,9)
+        reading.setSpacing(4)
         self.notices=QVBoxLayout()
         self.notices.setContentsMargins(0,0,0,0)
-        right.addLayout(self.notices)
+        reading.addLayout(self.notices)
         self.scroll=QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         QScroller.grabGesture(self.scroll.viewport(),QScroller.ScrollerGestureType.TouchGesture)
-        right.addWidget(self.scroll,1)
+        reading.addWidget(self.scroll,1)
         self.page=0
         self.tab(0)
 
@@ -315,6 +329,7 @@ class Workbench(QWidget):
         self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
         self.edit.setVisible(bool(a.get('recorded')))
+        self.action_divider.setVisible(not self.edit.isHidden() or not self.switch.isHidden())
         self.edit.setEnabled(not self.busy)
         key=(self.selected,self.page)
         signature=(key,current,a,self.busy,pending,self.tasks if current and self.page==0 else None,

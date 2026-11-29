@@ -516,7 +516,13 @@ class Window(QWidget):
 
     def apply_theme(self, *_):
         self.dark=QApplication.styleHints().colorScheme()==Qt.ColorScheme.Dark
-        style=desktop_style(ASSETS,self.dark,accent_color(),bool(self.glass and not self.glass.opaque))
+        reduced=bool(self.glass and self.glass.opaque)
+        if sys.platform=='win32':
+            personalization=QSettings(r'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',QSettings.Format.NativeFormat)
+            reduced=not personalization.value('EnableTransparency',1,type=int)
+        self.home.set_material(self.dark,self.glass is not None,reduced)
+        if self.glass:self.glass.sync_material()
+        style=desktop_style(ASSETS,self.dark,accent_color())
         app=QApplication.instance()
         if app.styleSheet()!=style:app.setStyleSheet(style)
         if sys.platform=='win32':

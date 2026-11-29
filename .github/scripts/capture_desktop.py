@@ -1,7 +1,7 @@
 from pathlib import Path
+from datetime import datetime
 import subprocess
 import sys
-from time import time
 from unittest.mock import patch
 
 from PySide6.QtCore import QRect
@@ -18,26 +18,41 @@ def capture(window, filename):
         region=','.join(str(n) for n in bounds.getRect())
         subprocess.run(['/usr/sbin/screencapture','-x','-R'+region,str(filename)],check=True)
     else:
-        from PIL import ImageGrab
         from ctypes import byref, c_void_p, sizeof, windll
         from ctypes.wintypes import RECT
+        from PySide6.QtGui import QImage
+        hwnd=c_void_p(int(window.winId()))
+        user,gdi=windll.user32,windll.gdi32
+        user.GetWindowDC.restype=gdi.CreateCompatibleDC.restype=gdi.CreateCompatibleBitmap.restype=gdi.SelectObject.restype=c_void_p
         rect=RECT()
-        hwnd=int(window.winId())
-        result=windll.dwmapi.DwmGetWindowAttribute(c_void_p(hwnd),9,byref(rect),sizeof(rect))
-        if result==0 and windll.user32.GetForegroundWindow()==hwnd:
-            ImageGrab.grab((rect.left,rect.top,rect.right,rect.bottom),all_screens=True).save(filename)
-        else:
-            ImageGrab.grab(window=hwnd).save(filename)
+        user.GetWindowRect(hwnd,byref(rect))
+        dc=c_void_p(user.GetWindowDC(hwnd))
+        memory=c_void_p(gdi.CreateCompatibleDC(dc))
+        bitmap=c_void_p(gdi.CreateCompatibleBitmap(dc,rect.right-rect.left,rect.bottom-rect.top))
+        previous=c_void_p(gdi.SelectObject(memory,bitmap))
+        try:
+            if not user.PrintWindow(hwnd,memory,2):raise OSError('PrintWindow failed')
+            gdi.SelectObject(memory,previous)
+            image=QImage.fromHBITMAP(bitmap.value)
+            frame=RECT()
+            if windll.dwmapi.DwmGetWindowAttribute(hwnd,9,byref(frame),sizeof(frame))==0:
+                image=image.copy(frame.left-rect.left,frame.top-rect.top,frame.right-frame.left,frame.bottom-frame.top)
+            if not image.save(str(filename)):raise OSError(str(filename))
+        finally:
+            gdi.SelectObject(memory,previous)
+            gdi.DeleteObject(bitmap)
+            gdi.DeleteDC(memory)
+            user.ReleaseDC(hwnd,dc)
 
 
 app = QApplication([])
 with patch('desktop_app.DesktopBridge.start'), patch('desktop_app.ReleaseCheck.start'):
     window = Window(app_icon())
 
-now = int(time())
+now = int(datetime(2026,11,29,15,30).timestamp())
 def profile(name, email, space, plan, remaining):
     return dict(name=name, email=email, space=space, plan=plan, recorded=True, signed=True,allowed=remaining>0,
-                updated=now, available=1, subscriptionUntil='2026-12-28T09:00:00+00:00',
+                updated=now, available=1, subscriptionUntil=datetime(2026,12,28,9).astimezone().isoformat(),
                 windows=[dict(bucket='codex', slot='primary', minutes=10080,
                               remaining=remaining, reset=now + 3 * 86400)])
 
@@ -59,8 +74,9 @@ window.raise_()
 window.activateWindow()
 QTest.qWait(650)
 if window.glass:
-    print('Native material:', window.glass.layer.className(), 'reduced transparency:', window.glass.opaque, flush=True)
-    assert window.glass.layer.window() and window.glass.layer.frame().size.width > 0
+    for surface,layer in window.glass.layers:
+        print(surface.objectName(),layer.className(),layer.frame(),flush=True)
+        assert layer.window() and abs(layer.frame().size.width-surface.width())<1
 platform='macOS' if sys.platform=='darwin' else 'Windows'
 out = Path('dist')
 out.mkdir(exist_ok=True)

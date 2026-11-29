@@ -2,8 +2,9 @@ QWidget { color: @text@; font-size: 13px; }
 QWidget#window, QWidget#scrollContent, QScrollArea, QScrollArea > QWidget > QWidget, QLabel {
     background: transparent;
 }
-QFrame#sidebar { background: @sidebar@; border-right: 1px solid @line@; }
-QFrame#workspacePanel, QDialog, QFrame#settings { background: @canvas@; }
+QFrame#workspacePanel { background: transparent; }
+QDialog, QFrame#settings { background: @canvas@; }
+QFrame#readingPane { background: @canvas@; border-radius: 17px; border: 1px solid @line@; }
 QFrame#surface, QFrame#hero, QFrame#pairing {
     background: @group@; border: none; border-radius: 13px;
 }
@@ -27,7 +28,7 @@ QLabel#tempPill { color: @amber@; background: @amberBg@; }
 QListWidget, QScrollArea { background: transparent; border: none; }
 QListWidget::item { border-radius: 10px; border: 1px solid transparent; }
 QListWidget::item:hover { background: @hover@; }
-QListWidget::item:selected { background: @tint@; }
+QListWidget::item:selected { background: @railSelection@; border: 1px solid @railEdge@; }
 QListWidget:focus::item:selected { border-color: @accent@; }
 QPushButton { background: @control@; border: 1px solid transparent; border-radius: 12px; padding: 5px 12px; }
 QPushButton:hover { background: @hover@; }
@@ -41,10 +42,12 @@ QPushButton#disclosure { text-align: left; background: @group@; padding: 9px 12p
 QPushButton#unpair { color: @danger@; }
 QPushButton::menu-indicator { subcontrol-position: right center; right: 6px; }
 QPushButton[hasMenu="true"] { padding-right: 18px; }
-QFrame#segments { background: @control@; border-radius: 15px; }
-QPushButton#tab { background: transparent; border: 1px solid transparent; border-radius: 12px; padding: 3px 15px; }
+QFrame#toolbarDivider { background: @thumb@; border: none; }
+QPushButton#tab, QPushButton#toolbarAction { background: transparent; border: 1px solid transparent; border-radius: 11px; padding: 4px 16px; }
+QPushButton#toolbarAction { padding-right: 21px; }
 QPushButton#tab:hover { background: @hover@; }
-QPushButton#tab:checked { background: @selected@; border-color: @line@; font-weight: 600; }
+QPushButton#tab:checked { background: @selected@; border-color: @railEdge@; font-weight: 600; }
+QPushButton#toolbarAction:hover { background: @hover@; }
 QPushButton:focus, QPushButton#primary:focus, QPushButton#tab:focus, QPushButton#quiet:focus,
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 1px solid @accent@; }
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {

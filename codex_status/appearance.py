@@ -9,8 +9,7 @@ def accent_color():
     return QApplication.palette().color(QPalette.ColorRole.Accent)
 
 
-def desktop_style(assets,dark,accent,glass):
-    # Keep the reading surface solid. Only the Mac sidebar reveals the native material.
+def desktop_style(assets,dark,accent):
     tones={
         'canvas':('#ffffff','#1c1c1e'), 'sidebar':('#f2f4f7','#26272a'),
         'group':('#f5f6f8','#27282b'), 'control':('#eceef1','#393a3e'),
@@ -34,8 +33,8 @@ def desktop_style(assets,dark,accent,glass):
     mix=.28 if dark else .17
     selected=QColor(*(round(a*mix+b*(1-mix)) for a,b in zip(rgb.getRgb()[:3],base.getRgb()[:3])))
     colors['tint']=selected.name()
-    if glass:
-        colors['sidebar']='rgba(37,38,40,175)' if dark else 'rgba(245,247,249,170)'
+    colors['railSelection']=f'rgba({selected.red()},{selected.green()},{selected.blue()},196)'
+    colors['railEdge']='rgba(255,255,255,85)' if dark else 'rgba(255,255,255,205)'
     colors['check']=(assets/'check.svg').as_posix()
     style=(assets/'desktop.qss').read_text(encoding='utf8')
     for name,value in colors.items():style=style.replace('@'+name+'@',value)

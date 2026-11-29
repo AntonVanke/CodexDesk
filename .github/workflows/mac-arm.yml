@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes '参照 macOS 27 Golden Gate 重构桌面界面。账号侧栏、额度概览、项目、交接、设置和快捷面板共用一套随系统切换的浅色与深色外观。Mac 使用原生玻璃侧栏和窗口按钮，Windows 使用系统标题栏并支持贴靠。安装包附带屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '侧栏和工具栏各自悬浮在背景上，账户数据区使用独立实色底板。Mac 采用两块原生玻璃材质，Windows 在窗口内绘制雾面、折射边缘和投影。安装包附带屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
