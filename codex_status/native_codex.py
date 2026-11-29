@@ -112,6 +112,11 @@ class RPC:
         self.seq = 0
         self.pending = {}
         self.logins = {}
+        self.turn_watchers = {}
+
+    def watch_turn(self,thread):
+        self.turn_watchers[thread]=asyncio.get_running_loop().create_future()
+        return self.turn_watchers[thread]
 
     async def __aenter__(self):
         exe, _, _ = await asyncio.to_thread(desktop_paths)
@@ -154,6 +159,10 @@ class RPC:
                     elif msg['method']=='account/login/completed':
                         params=msg['params']
                         self.logins[params.get('loginId')]=params
+                    elif msg['method']=='turn/completed':
+                        params=msg['params']
+                        done=self.turn_watchers.pop(params['threadId'],None)
+                        if done is not None and not done.done():done.set_result(params['turn'])
                 elif (future := self.pending.get(msg.get('id'))) is not None and not future.done():
                     if 'error' in msg:
                         future.set_exception(RPCError(msg['error']['message']))

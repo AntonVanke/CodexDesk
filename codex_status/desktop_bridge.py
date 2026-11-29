@@ -57,7 +57,7 @@ class DesktopBridge:
         self.sent_alerts = None
         app_data=Path.home()/'Library/Application Support' if sys.platform=='darwin' else Path(os.environ['LOCALAPPDATA'])
         self.desk=Workspace(app_data/'CodexDesk', self.events.workspace.emit,
-            self.events.stage.emit,self.server_request)
+            self.events.stage.emit,self.server_request,lambda:self.usage_wake.set())
         self.desk.current_tasks=lambda profile:CodexTasks().snapshot({'id':profile['workspace'],'user_id':profile['user']})['tasks']
         self.pending_requests={}
 
@@ -81,6 +81,8 @@ class DesktopBridge:
             try:
                 if action=='configure':
                     await self.desk.configure(*args)
+                elif action=='auto_activate':
+                    self.desk.set_auto_activate(bool(args))
                 elif action=='remove':
                     self.desk.remove(args)
                 elif action=='open':
@@ -276,7 +278,13 @@ class DesktopBridge:
                         'window_minutes': window['window_minutes'], 'resets': self.quota['resets'] if self.quota else None,
                         'identity':self.desk.active,'plan': bucket.get('plan_type') or '', 'synced_at': time.time(), 'address': self.address}
                     self.quota_checked = datetime.fromisoformat(stamp).timestamp()
-                    self.desk.update_window(self.desk.active,self.quota)
+                    for observed in windows:
+                        left=100-observed['used_percent']
+                        prior=next((w['remaining'] for w in (self.desk.live or {}).get('windows',[])
+                                    if w['bucket']=='codex' and w['minutes']==observed['window_minutes']),None)
+                        if prior is not None and (prior==0)!=(left==0):self.usage_wake.set()
+                        self.desk.update_window(self.desk.active,dict(self.quota,remaining=left,
+                            reset=observed['resets_at'],window_minutes=observed['window_minutes']))
                     self.events.updated.emit(self.quota)
                     self.wake.set()
             await asyncio.sleep(0.5)
@@ -301,6 +309,9 @@ class DesktopBridge:
                         await self.desk.refresh(rpc,detail=detail)
                     if detail:
                         next_detail=time.monotonic()+300
+                        for w in (self.desk.live or {}).get('windows',[]):
+                            if w['bucket']=='codex' and w['remaining']==0 and w.get('reset'):
+                                next_detail=min(next_detail,time.monotonic()+max(28,w['reset']-time.time()+1))
                         self.publish_quota()
             except Exception as error:
                 self.events.stage.emit(str(error))

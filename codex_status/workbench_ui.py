@@ -132,9 +132,12 @@ class Workbench(QWidget):
         self.record.clicked.connect(lambda:self.action.emit('record',None))
         left.addWidget(self.record)
         root.addWidget(sidebar)
-        right=QVBoxLayout()
+        workspace=QFrame()
+        workspace.setObjectName('workspacePanel')
+        right=QVBoxLayout(workspace)
+        right.setContentsMargins(16,14,12,12)
         right.setSpacing(6)
-        root.addLayout(right,1)
+        root.addWidget(workspace,1)
         self.name=ElidedLabel('账号工作台','title')
         right.addWidget(self.name)
         self.identity=ElidedLabel('','muted')
@@ -356,6 +359,11 @@ class Workbench(QWidget):
         if a.get('validation'):
             v=a['validation']
             row(details,VALIDATION[v['state']],stamp(v['at']))
+        if a.get('resetActivation'):
+            event=a['resetActivation']
+            states={'pending':'等待激活','sending':'发送中','submitted':'已发送','done':'已收到回复',
+                    'failed':'激活失败','uncertain':'发送结果待核对','skipped':'已跳过'}
+            row(details,'重置激活 · '+states[event['status']],stamp(event['at']))
         if current:
             threads=card(box)
             row(threads,'当前对话',str(len(self.tasks)))

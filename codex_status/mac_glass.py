@@ -4,10 +4,9 @@ import objc
 from AppKit import (
     NSColor, NSViewHeightSizable, NSViewWidthSizable, NSVisualEffectBlendingModeBehindWindow,
     NSVisualEffectMaterialSidebar, NSVisualEffectStateActive, NSVisualEffectView,
-    NSWindowBelow, NSWorkspace,
+    NSWindowBelow, NSWorkspace, NSWindowTitleHidden, NSAppearance, NSAppearanceNameDarkAqua,
 )
 from PySide6.QtCore import QObject, QEvent, QVariantAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QLinearGradient
 
 
 class GlassWindow(QObject):
@@ -17,6 +16,9 @@ class GlassWindow(QObject):
         self.system=NSWorkspace.sharedWorkspace()
         view=objc.objc_object(c_void_p=c_void_p(int(window.winId())))
         native=view.window()
+        native.setTitleVisibility_(NSWindowTitleHidden)
+        native.setTitlebarAppearsTransparent_(True)
+        native.setAppearance_(NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua))
         native.setOpaque_(False)
         native.setBackgroundColor_(NSColor.clearColor())
         content=native.contentView()
@@ -68,25 +70,3 @@ class GlassWindow(QObject):
     def animate(self,value):
         self.glint=float(value)
         self.window.update()
-
-    def brush(self,rect,dark):
-        tint=QLinearGradient(rect.topLeft(),rect.bottomRight())
-        if dark:
-            tint.setColorAt(0,QColor(32,49,55,158+round(12*self.glint)))
-            tint.setColorAt(1,QColor(19,31,39,202))
-        else:
-            tint.setColorAt(0,QColor(240,253,250,132+round(18*self.glint)))
-            tint.setColorAt(.48,QColor(235,244,250,164))
-            tint.setColorAt(1,QColor(244,239,251,180))
-        return tint
-
-    def stylesheet(self,dark):
-        if self.opaque:return ''
-        panel='rgba(25,42,50,188)' if dark else 'rgba(255,255,255,157)'
-        edge='rgba(215,242,255,52)' if dark else 'rgba(255,255,255,225)'
-        tint='rgba(52,86,78,188)' if dark else 'rgba(216,244,234,185)'
-        return f"""
-        QFrame#surface {{ background:{panel}; border:1px solid {edge}; border-radius:16px; }}
-        QFrame#hero {{ background:{tint}; border:1px solid {edge}; border-radius:18px; }}
-        QPushButton#tab:checked {{ background:{tint}; border:1px solid {edge}; border-radius:9px; }}
-        """

@@ -29,7 +29,7 @@ with patch('desktop_app.DesktopBridge.start'), patch('desktop_app.ReleaseCheck.s
 
 now = int(time())
 def profile(name, email, space, plan, remaining):
-    return dict(name=name, email=email, space=space, plan=plan, recorded=True, signed=True,
+    return dict(name=name, email=email, space=space, plan=plan, recorded=True, signed=True,allowed=remaining>0,
                 updated=now, available=1, subscriptionUntil='2026-12-28T09:00:00+00:00',
                 windows=[dict(bucket='codex', slot='primary', minutes=10080,
                               remaining=remaining, reset=now + 3 * 86400)])
@@ -61,3 +61,11 @@ QTest.qWait(350)
 assert isinstance(app.activePopupWidget(), QMenu)
 capture(window, out / 'CodexDesk-macOS-context-menu.png')
 app.activePopupWidget().close()
+data=dict(window.home.data)
+data['accounts']=dict(data['accounts'])
+data['accounts']['personal']=profile('个人账号','personal@example.com','个人空间','pro',0)
+window.workspace_updated(data)
+window.show_quick_panel()
+QTest.qWait(300)
+capture(window.quick,out/'CodexDesk-macOS-accounts.png')
+window.quick.hide()

@@ -10,6 +10,7 @@ import uuid
 
 from native_codex import RPC, RPCError, close_desktop, open_desktop
 from account import read_account
+from quota_policy import reset_snapshot, reset_detected
 
 
 def roots_key(roots):
@@ -53,7 +54,7 @@ async def quota_details(rpc, profile):
                 windows.append(dict(bucket=name, slot=slot, minutes=win.get('windowDurationMins'),
                     remaining=round(100-win['usedPercent']), reset=win.get('resetsAt')))
     cards=result.get('rateLimitResetCredits') or {}
-    details=dict(plan=(who.get('account') or {}).get('planType'),windows=windows,
+    details=dict(plan=(who.get('account') or {}).get('planType'),windows=windows,allowed=result.get('ordinaryUsageAllowed'),
                  available=cards.get('availableCount'),credits=cards.get('credits') or [],updated=time.time())
     local=await asyncio.to_thread(read_account)
     if local and (local['id'],local['user_id'])==(profile['workspace'],profile['user']):
@@ -62,7 +63,7 @@ async def quota_details(rpc, profile):
 
 
 class Workspace:
-    def __init__(self, root, notify, progress, requests):
+    def __init__(self, root, notify, progress, requests, after_activation=None):
         self.root=Path(root)
         self.path=self.root/'workspace.json'
         self.state=json.loads(self.path.read_bytes()) if self.path.exists() else {'accounts':{},'jobs':[]}
@@ -78,6 +79,11 @@ class Workspace:
         self.runner=None
         self.current_tasks=lambda profile: []
         self.runner_key=None
+        self.activation_task=None
+        self.after_activation=after_activation
+        for entry in self.state.get('quotaCycles',{}).values():
+            event=entry.get('event')
+            if event and event['status']=='sending':event['status']='uncertain'
 
     def save(self):
         self.root.mkdir(parents=True,exist_ok=True)
@@ -98,7 +104,10 @@ class Workspace:
         jobs=[{k:v for k,v in job.items() if k!='items'} | {'items':[
             {k:v for k,v in item.items() if k in ('title','status','original','target','recipient','wait','reason','question','summary','messageId')}
             for item in job['items']]} for job in self.state['jobs'] if job['source']==self.active or (job['target']==self.active and accounts.get(self.active,{}).get('group') and accounts[self.active]['group']==accounts.get(job['source'],{}).get('group'))]
-        return {'active':self.active,'accounts':accounts,'jobs':jobs,
+        for key,row in accounts.items():
+            event=self.state.get('quotaCycles',{}).get(key,{}).get('event')
+            if event:row['resetActivation']={'status':event['status'],'at':event['at']}
+        return {'active':self.active,'accounts':accounts,'jobs':jobs,'autoActivate':self.state.get('autoActivate',True),
                 'pending':next((j['target'] for j in self.state['jobs'] if not j.get('finished')),None)}
 
     def update_window(self,key,detail):
@@ -148,9 +157,71 @@ class Workspace:
             if active in accounts:
                 accounts[active].update(quota)
                 self.save()
+            self.observe_reset(active,quota)
             self.emit()
             if changed or record:
                 await self.projects(rpc)
+
+    def set_auto_activate(self,enabled):
+        self.state['autoActivate']=enabled
+        if not enabled:
+            for entry in self.state.get('quotaCycles',{}).values():
+                if entry.get('event',{}).get('status')=='pending':entry['event']['status']='skipped'
+        self.save()
+        self.emit()
+
+    def observe_reset(self,key,quota):
+        entry=self.state.setdefault('quotaCycles',{}).setdefault(key,{})
+        previous=entry.get('snapshot')
+        snapshot=reset_snapshot(quota)
+        event=entry.get('event')
+        if previous!=snapshot:
+            if self.state.get('autoActivate',True) and reset_detected(previous,snapshot,quota['updated']):
+                same_window=event and event.get('windows')=={k:v[1] for k,v in snapshot['windows'].items()}
+                late_receipt=same_window and previous['allowed']==snapshot['allowed'] and previous['windows']==snapshot['windows']
+                if not late_receipt and not (event and event['status']=='pending'):
+                    event=entry['event']=dict(id=str(uuid.uuid4()),at=quota['updated'],status='pending',
+                        windows={k:v[1] for k,v in snapshot['windows'].items()})
+            if snapshot['allowed'] is None and previous:snapshot['allowed']=previous['allowed']
+            entry['snapshot']=snapshot
+            self.save()
+        if (event and event['status']=='pending' and quota.get('allowed') is True and
+                all(v[0]>0 for v in snapshot['windows'].values()) and self.state.get('autoActivate',True)
+                and (not self.activation_task or self.activation_task.done())):
+            self.activation_task=asyncio.create_task(self.activate_reset(key,event))
+
+    async def activate_reset(self,key,event):
+        try:
+            async with RPC() as rpc:
+                async with self.lock:
+                    if (self.active!=key or event['status']!='pending' or not self.state.get('autoActivate',True)
+                            or (await identities(rpc))[0]!=key):return
+                    folder=self.root/'activation'
+                    folder.mkdir(parents=True,exist_ok=True)
+                    result=await rpc.call('thread/start',dict(cwd=str(folder),ephemeral=True,sandbox='read-only',
+                                          approvalPolicy='never',developerInstructions='只回复 OK，无需使用任何工具。'))
+                    thread=result['thread']['id']
+                    if (await identities(rpc))[0]!=key:return
+                    finished=rpc.watch_turn(thread)
+                    event['status']='sending'
+                    self.save()
+                    self.emit()
+                    result=await rpc.call('turn/start',dict(threadId=thread,clientUserMessageId=event['id'],
+                                          input=[{'type':'text','text':'请只回复 OK。'}]))
+                    event['status']='submitted'
+                    self.save()
+                turn=await asyncio.wait_for(finished,120)
+                event['status']='done' if turn['id']==result['turn']['id'] and turn['status']=='completed' else 'failed'
+        except RPCError:
+            if event['status']=='pending':return
+            event['status']='failed'
+        except (OSError,RuntimeError,TimeoutError):
+            if event['status']=='pending':return
+            event['status']='uncertain' if event['status']=='sending' else 'submitted'
+        finally:
+            self.save()
+            self.emit()
+            if self.after_activation and event['status'] in ('submitted','done'):self.after_activation()
 
     async def owned_threads(self,rpc):
         return {t['id']:t for t in await rpc.pages('thread/list',currentAccountOnly=True,archived=False)
@@ -239,7 +310,9 @@ class Workspace:
                 else:
                     state='online'
                     row.update(quota)
-                    if self.active==key and self.live:self.live.update(quota)
+                    if self.active==key and self.live:
+                        self.live.update(quota)
+                        self.observe_reset(key,quota)
             row['validation']={'state':state,'at':checked}
             if key==self.active and self.live:self.live['validation']=row['validation']
         self.save()

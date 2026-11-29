@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timezone, timedelta
 
 from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 )
 from desktop_bridge import DesktopBridge
 from workbench_ui import Workbench
+from quick_panel import QuickPanel, suggestion_text
+from quota_policy import recommendation
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from release_check import ReleaseCheck
 from version import APP_VERSION, FIRMWARE_VERSION, version_tuple
@@ -68,73 +70,7 @@ def app_icon():
     return QIcon(pixmap)
 
 
-STYLE = '''
-QWidget { font-family: "Microsoft YaHei UI"; font-size: 13px; color: #203832; }
-QWidget#window { background: transparent; }
-QLabel { background: transparent; }
-QLabel#title { font-size: 22px; font-weight: 600; }
-QLabel#subtitle, QLabel#muted { color: #71827b; font-size: 12px; }
-QLabel#badge { color: #347b61; background: #e4f2e9; border-radius: 11px; padding: 5px 10px; font-size: 11px; }
-QFrame#hero { background: #e9f2eb; border: 1px solid #dfebe2; border-radius: 20px; }
-QLabel#quota { font-family: "Segoe UI"; font-size: 66px; font-weight: 600; color: #183e30; }
-QLabel#percent { font-family: "Segoe UI"; font-size: 26px; color: #547766; padding-bottom: 12px; }
-QLabel#reset { font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 18px; font-weight: 600; color: #244939; }
-QLabel#section { font-size: 13px; font-weight: 600; }
-QFrame#settings, QFrame#pairing { background: #ffffff; border: 1px solid #e6ebe7; border-radius: 16px; }
-QFrame#divider { background: #eaf0eb; max-height: 1px; border: none; }
-QProgressBar { background: #d4e5d8; border: none; border-radius: 3px; height: 6px; }
-QProgressBar::chunk { background: #3e9471; border-radius: 3px; }
-QComboBox, QSpinBox, QLineEdit { background: #f5f7f5; border: 1px solid #e2e8e3; border-radius: 9px; min-height: 34px; padding: 0 11px; }
-QComboBox:focus, QSpinBox:focus, QLineEdit:focus { border: 1px solid #6b9b83; }
-QLineEdit:read-only { border-color: transparent; background: #eef4ef; }
-QLineEdit#pairCode { font-family: "Consolas"; font-size: 18px; font-weight: 600; min-height: 44px; border-radius: 11px; }
-QPushButton#unpair { color: #bd454f; background: transparent; }
-QPushButton#unpair:hover { background: #fbecef; }
-QPushButton#unpair:disabled { color: #9ba8a0; }
-QComboBox::drop-down { border: none; width: 25px; }
-QComboBox QAbstractItemView { background: white; selection-background-color: #e9f2eb; selection-color: #203832; padding: 5px; }
-QSpinBox { min-width: 80px; }
-QSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right; width: 22px; height: 17px; border: none; background: transparent; }
-QSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right; width: 22px; height: 17px; border: none; background: transparent; }
-QPushButton { background: #edf2ee; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 500; }
-QPushButton:hover { background: #e2ebe4; }
-QPushButton:pressed { background: #d5e3da; }
-QPushButton:disabled { color: #9ba8a0; }
-QPushButton#windowControl { background: transparent; font-family: "Segoe UI"; font-size: 20px; padding: 0; border-radius: 7px; }
-QPushButton#windowControl:hover { background: #e2ebe4; }
-QPushButton#settingsControl { background: transparent; font-family: "Segoe MDL2 Assets"; font-size: 18px; padding: 0; border-radius: 7px; }
-QPushButton#settingsControl:hover { background: #e2ebe4; }
-QPushButton#primary { background: #255b44; color: #ffffff; border-radius: 11px; padding: 11px 16px; }
-QPushButton#primary:hover { background: #1e4c38; }
-QPushButton#primary:disabled { background: #82a08b; }
-QCheckBox { spacing: 9px; }
-QCheckBox::indicator { width: 17px; height: 17px; border: 1px solid #baccc0; border-radius: 5px; background: #ffffff; }
-QCheckBox::indicator:checked { background: #347b59; border-color: #347b59; image: url("@CHECK_ICON@"); }
-QMenu { background: white; border: 1px solid #dfe6e0; padding: 5px; }
-QMenu::item { padding: 8px 24px; border-radius: 5px; }
-QMenu::item:selected { background: #e9f2eb; }
-QSlider::groove:horizontal { height: 4px; background: #d4e5d8; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #347b59; border-radius: 2px; }
-QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: #347b59; border-radius: 7px; }
-QFrame#surface { background:#ffffff; border:1px solid #dfe6e0; border-radius:14px; }
-QLabel#metric { font-size:28px; font-weight:700; color:#244939; }
-QLabel#currentPill, QLabel#savedPill, QLabel#tempPill { border-radius:6px; padding:2px 7px; font-size:11px; font-weight:600; }
-QLabel#currentPill { background:#d4eedc; color:#215d3f; }
-QLabel#savedPill { background:#e1eafa; color:#315895; }
-QLabel#tempPill { background:#f8e9ce; color:#81531c; }
-QListWidget, QScrollArea, QWidget#scrollContent, QScrollArea > QWidget > QWidget { background:transparent; border:none; outline:0; }
-QListWidget::item { padding:0; border:1px solid transparent; border-radius:10px; }
-QListWidget::item:hover { background:#f5f7f5; }
-QListWidget::item:selected { background:#e9f2eb; border-color:#baccc0; }
-QPushButton#tab, QPushButton#quiet { background:transparent; padding:6px 11px; color:#547766; }
-QPushButton#tab:checked { background:#d4e5d8; color:#244939; font-weight:600; }
-QPushButton#quiet:hover, QPushButton#tab:hover { background:#e2ebe4; }
-QScrollBar:vertical { background:transparent; width:7px; margin:3px 1px; }
-QScrollBar::handle:vertical { background:#baccc0; border-radius:3px; min-height:28px; }
-QScrollBar::handle:vertical:hover { background:#71827b; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
-'''.replace('@CHECK_ICON@',(ASSETS/'check.svg').as_posix()).replace('Microsoft YaHei UI',UI_FONT)
+STYLE = (ASSETS/'dusk.qss').read_text(encoding='utf8').replace('@FONT@',UI_FONT).replace('@CHECK@',(ASSETS/'check.svg').as_posix())
 
 
 def label(text, name=None):
@@ -146,8 +82,10 @@ def label(text, name=None):
 
 class FramelessDialog(QDialog):
     def __init__(self, parent):
-        super().__init__(parent,Qt.WindowType.Tool|Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        flags=(Qt.WindowType.Dialog|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowCloseButtonHint
+               if sys.platform=='darwin' else Qt.WindowType.Tool|Qt.WindowType.FramelessWindowHint)
+        super().__init__(parent,flags)
+        if sys.platform!='darwin':self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.drag_offset=None
 
     def mousePressEvent(self, event):
@@ -175,7 +113,13 @@ class Window(QWidget):
         self.setObjectName('window')
         self.setWindowTitle('Codex Desk')
         self.setWindowIcon(icon)
-        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        if sys.platform=='darwin':
+            flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
+            if hasattr(Qt.WindowType,'ExpandedClientAreaHint'):
+                flags|=Qt.WindowType.ExpandedClientAreaHint|Qt.WindowType.NoTitleBarBackgroundHint
+            self.setWindowFlags(flags)
+        else:
+            self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(790,540)
         self.resize(900,640)
@@ -203,7 +147,10 @@ class Window(QWidget):
         self.status_kind = 'muted'
         self.device_version = None
         self.release = None
-        self.dark = self.effective_theme()==1
+        self.dark=True
+        self.wave=QPixmap(str(ASSETS/'dusk-waves.jpg'))
+        self.suggestion=None
+        self.notice_action=self.open_release
         self.glass=None
         self.build_ui()
         self.events = Events()
@@ -213,6 +160,7 @@ class Window(QWidget):
         self.events.working.connect(self.operation_busy)
         self.events.request.connect(self.native_request)
         self.home.action.connect(self.bridge.desk_action)
+        self.activate_check.toggled.connect(lambda on:self.bridge.desk_action('auto_activate',on))
         self.events.ready.connect(self.ready)
         self.events.connection.connect(self.connection_changed)
         self.events.busy.connect(self.set_busy)
@@ -236,7 +184,7 @@ class Window(QWidget):
         self.sync_button.clicked.connect(self.manual_sync)
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip('Codex Desk · 账号工作台')
-        menu = QMenu(self)
+        self.tray_menu=menu=QMenu(self)
         menu.addSection('快速切换账号')
         self.account_separator=menu.addSeparator()
         self.tray_accounts={}
@@ -247,10 +195,14 @@ class Window(QWidget):
         self.release_action.setEnabled(False)
         menu.addSeparator()
         self.quit_action=menu.addAction('退出应用', self.quit)
-        self.tray.setContextMenu(menu)
+        self.quick=QuickPanel(self)
+        self.quick.switch.connect(self.quick_switch)
+        self.quick.refresh.connect(lambda:self.bridge.desk_action('refresh'))
+        self.quick.record.connect(lambda:self.bridge.desk_action('record',self.home.data['active']))
+        self.quick.open_desk.connect(self.restore)
         self.refresh_tray_accounts()
         self.tray.activated.connect(self.tray_activated)
-        self.tray.messageClicked.connect(self.open_release)
+        self.tray.messageClicked.connect(lambda:self.notice_action())
         self.tray.show()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -272,24 +224,36 @@ class Window(QWidget):
     def paintEvent(self, event):
         painter=QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor('#34463e' if self.dark else '#dce7df'),1))
-        if self.glass and not self.glass.opaque:
-            painter.setBrush(self.glass.brush(self.rect(),self.dark))
-            painter.setPen(QPen(QColor(225,248,255,80 if self.dark else 210),1))
-        else:
-            painter.setBrush(QColor('#141e1a' if self.dark else '#f6f8f7'))
-        painter.drawRoundedRect(self.rect().adjusted(1,1,-1,-1),20,20)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        outline=QPainterPath()
+        radius=0 if self.isMaximized() or self.isFullScreen() else 16
+        outline.addRoundedRect(self.rect().adjusted(1,1,-1,-1),radius,radius)
+        painter.setClipPath(outline)
+        if self.glass and not self.glass.opaque:painter.setOpacity(.90+.04*self.glass.glint)
+        painter.drawPixmap(self.rect(),self.wave)
+        painter.setOpacity(1)
+        painter.setPen(QPen(QColor(216,188,240,66),1))
+        painter.drawPath(outline)
 
     def mousePressEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton and event.position().y()<80:
             self.windowHandle().startSystemMove()
+
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton and event.position().y()<65:
+            self.toggle_zoom()
+        else:super().mouseDoubleClickEvent(event)
+
+    def toggle_zoom(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
 
     def build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 18)
         layout.setSpacing(16)
         heading = QHBoxLayout()
-        heading.addWidget(label('Codex Desk', 'title'))
+        if sys.platform=='darwin':heading.addSpacing(68)
+        heading.addWidget(label('Codex Desk', 'brand'))
         heading.addStretch()
         self.badge = label('准备连接', 'badge')
         self.badge.hide()
@@ -298,13 +262,14 @@ class Window(QWidget):
         self.accessory_dot.setAccessibleName('蓝牙小屏同步状态')
         self.accessory_dot.setToolTip('小屏 · 未连接')
         heading.addWidget(self.accessory_dot,alignment=Qt.AlignmentFlag.AlignVCenter)
-        self.settings_button=QPushButton('⚙' if sys.platform=='darwin' else '\ue713')
+        self.settings_button=QPushButton('⚙')
         self.settings_button.setObjectName('settingsControl')
         self.settings_button.setFixedSize(27,28)
         self.settings_button.setToolTip('设置')
         self.settings_button.clicked.connect(self.open_settings)
         heading.addWidget(self.settings_button,alignment=Qt.AlignmentFlag.AlignTop)
-        for symbol,action,tip in [('−',self.hide,'收起到托盘'),('×',self.hide,'收起到托盘')]:
+        controls=[] if sys.platform=='darwin' else [('−',self.hide,'收起到托盘'),('□',self.toggle_zoom,'最大化或还原'),('×',self.hide,'收起到托盘')]
+        for symbol,action,tip in controls:
             button=QPushButton(symbol)
             button.setObjectName('windowControl')
             button.setFixedSize(27,28)
@@ -312,6 +277,11 @@ class Window(QWidget):
             button.clicked.connect(action)
             heading.addWidget(button,alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(heading)
+        self.advice=QPushButton()
+        self.advice.setObjectName('suggestion')
+        self.advice.hide()
+        self.advice.clicked.connect(self.follow_suggestion)
+        layout.addWidget(self.advice)
 
         self.home=Workbench()
         layout.addWidget(self.home,1)
@@ -346,6 +316,7 @@ class Window(QWidget):
         layout.addWidget(self.status)
 
         self.preferences=FramelessDialog(self)
+        self.preferences.setWindowTitle('设置')
         self.preferences.setFixedWidth(390)
         outer=QVBoxLayout(self.preferences);outer.setContentsMargins(0,0,0,0)
         settings = QFrame()
@@ -357,9 +328,13 @@ class Window(QWidget):
         heading=QHBoxLayout();heading.addWidget(label('设置','title'));heading.addStretch()
         close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
         close.clicked.connect(self.preferences.reject);heading.addWidget(close);controls.addLayout(heading)
+        close.setVisible(sys.platform!='darwin')
         self.startup_check=QCheckBox('登录时启动')
         self.startup_check.setChecked(LOGIN_AGENT.is_file() if sys.platform=='darwin' else self.startup.contains('CodexDesk'))
         controls.addWidget(self.startup_check)
+        self.activate_check=QCheckBox('额度重置后发送一条激活消息')
+        self.activate_check.setChecked(True)
+        controls.addWidget(self.activate_check)
         self.sync_button.setText('刷新当前账号')
         controls.addWidget(self.sync_button)
         self.sync_button.show()
@@ -433,10 +408,51 @@ class Window(QWidget):
 
     def workspace_updated(self,data):
         self.home.show_state(data)
+        self.activate_check.blockSignals(True)
+        self.activate_check.setChecked(data.get('autoActivate',True))
+        self.activate_check.blockSignals(False)
+        self.update_advice()
         self.refresh_tray_accounts()
 
+    def update_advice(self):
+        hint=recommendation(self.home.data)
+        if hint!=self.suggestion:
+            prior=self.suggestion
+            self.suggestion=hint
+            self.advice.setVisible(bool(hint))
+            if hint:
+                text=suggestion_text(hint,self.home.data['accounts'])
+                self.advice.setText(text+('  ›' if hint[1] else ''))
+                self.advice.setEnabled(bool(hint[1]))
+                if not self.isVisible() and (not prior or prior[:2]!=hint[:2]):
+                    self.notice_action=self.show_quick_panel
+                    self.tray.showMessage('当前账号额度已尽',text)
+        if self.quick.isVisible():self.quick.update_accounts(self.home,hint)
+
+    def follow_suggestion(self):
+        if not self.suggestion:return
+        kind,key,_=self.suggestion
+        if kind=='switch':
+            self.home.switch_to(key)
+        elif key is not None:
+            for index in range(self.home.list.count()):
+                item=self.home.list.item(index)
+                if item.data(Qt.ItemDataRole.UserRole)==key:
+                    self.home.list.setCurrentItem(item)
+                    self.home.tab(0)
+                    break
+
+    def show_quick_panel(self):
+        self.update_advice()
+        self.quick.update_accounts(self.home,self.suggestion)
+        self.quick.present(self.tray.geometry())
+
+    def quick_switch(self,key):
+        self.quick.hide()
+        self.tray_switch(key)
+
     def refresh_tray_accounts(self):
-        menu=self.tray.contextMenu()
+        menu=self.tray_menu
         data=self.home.data
         accounts=data['accounts']
         keys=list(accounts) or [None]
@@ -475,6 +491,7 @@ class Window(QWidget):
         self.home.busy=busy
         self.home.details()
         self.refresh_tray_accounts()
+        if self.quick.isVisible():self.quick.update_accounts(self.home,self.suggestion)
         if not busy and self.switch_from_tray:
             self.switch_from_tray=False
             if self.status.text()!='账号切换完成':
@@ -541,23 +558,9 @@ class Window(QWidget):
         return self.screen_theme
 
     def apply_theme(self, *_):
-        self.dark = self.effective_theme()==1
-        colors = {'#203832':'#e3ece6','#71827b':'#9aaa9f','#e4f2e9':'#253d31',
-            '#347b61':'#8ed5b1','#e9f2eb':'#21382c','#dfebe2':'#354b3e','#183e30':'#d2f1df',
-            '#547766':'#a6c1af','#244939':'#d2e8da','#ffffff':'#1b2821','#e6ebe7':'#34463a',
-            '#eaf0eb':'#34463a','#d4e5d8':'#3b5143','#f5f7f5':'#24362b','#e2e8e3':'#405648',
-            '#eef4ef':'#24362b','#edf2ee':'#2c4134','#e2ebe4':'#3b5143','#d5e3da':'#47614f',
-            '#9ba8a0':'#65776b','#baccc0':'#557460','#dfe6e0':'#34463a',
-            '#bd454f':'#ff969e','#fbecef':'#45272d'}
-        colors.update({'#d4eedc':'#263f34','#215d3f':'#aae2bc','#e1eafa':'#2a384f','#315895':'#b2d1ff',
-                       '#f8e9ce':'#473a27','#81531c':'#f6cf90'})
-        style = STYLE
-        if self.dark:
-            style = re.sub(r'#[0-9a-f]{6}',lambda m:colors.get(m.group(),m.group()),style)
-            style = style.replace('background: white','background: #1b2821')
-            style += 'QPushButton#primary { color: #ffffff; }'
-        if self.glass:
-            style+=self.glass.stylesheet(self.dark)
+        style=STYLE
+        if self.glass and self.glass.opaque:
+            style+='QFrame#surface, QFrame#workspacePanel, QFrame#hero { background: #211a2b; }'
         QApplication.instance().setStyleSheet(style)
         self.refresh_state_colors()
         self.update()
@@ -566,6 +569,7 @@ class Window(QWidget):
 
     def edit_screen_style(self):
         dialog=FramelessDialog(self.preferences)
+        dialog.setWindowTitle('屏幕样式')
         dialog.setFixedWidth(360)
         outer=QVBoxLayout(dialog);outer.setContentsMargins(0,0,0,0)
         panel=QFrame();panel.setObjectName('settings');outer.addWidget(panel)
@@ -573,6 +577,7 @@ class Window(QWidget):
         heading=QHBoxLayout();heading.addWidget(label('屏幕样式','title'));heading.addStretch()
         close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
         close.clicked.connect(dialog.reject);heading.addWidget(close);layout.addLayout(heading)
+        close.setVisible(sys.platform!='darwin')
         layout.addWidget(label('用户名','section'))
         name=QLineEdit(self.username);name.setObjectName('screenUsername');name.setMaxLength(32)
         layout.addWidget(name)
@@ -725,6 +730,7 @@ class Window(QWidget):
         self.settings_button.setToolTip('设置 · 有可用更新' if available else '设置')
         notice='|'.join([latest['tag'],str(app_new),str(firmware_new)])
         if available and self.settings.value('updates/notified','')!=notice:
+            self.notice_action=self.open_release
             self.tray.showMessage('Codex Desk 有可用更新','\n'.join(lines)+'\n点击查看下载，安装由你手动进行。')
             self.settings.setValue('updates/notified',notice)
         self.preferences.adjustSize()
@@ -806,9 +812,16 @@ class Window(QWidget):
 
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.quick.isVisible():self.quick.hide()
+            else:self.show_quick_panel()
+        elif reason==QSystemTrayIcon.ActivationReason.Context:
+            self.quick.hide()
+            self.tray_menu.popup(QCursor.pos())
+        elif reason==QSystemTrayIcon.ActivationReason.DoubleClick:
             self.restore()
 
     def restore(self):
+        self.quick.hide()
         self.showNormal()
         self.raise_()
         self.activateWindow()
