@@ -1,0 +1,58 @@
+name: macOS Apple Silicon
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: codex_status
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - run: python -m pip install -r ../requirements-dev.txt
+      - name: Exercise the native glass window
+        run: |
+          python - <<'PY'
+          from unittest.mock import patch
+          from PySide6.QtWidgets import QApplication
+          from desktop_app import Window, app_icon
+          app=QApplication([])
+          with patch('desktop_app.DesktopBridge.start'), patch('desktop_app.ReleaseCheck.start'):
+              win=Window(app_icon())
+              win.show()
+              app.processEvents()
+              assert win.glass.layer.window() and win.glass.layer.frame().size.width > 0
+              print('Native material:',win.glass.layer.className())
+              assert not win.grab().isNull()
+          PY
+      - name: Bundle app and existing firmware
+        run: |
+          mkdir -p build
+          curl -fsSL --retry 3 https://github.com/AntonVanke/CodexDesk/releases/download/v2.0.0/codex_status.img -o build/codex_status.img
+          echo "36f73e8c6877174d6db0d996a1ddb00505bc08d429dfff41b9e38c8d8099d69e  build/codex_status.img" | shasum -a 256 -c -
+          python -c "from PIL import Image; Image.open('app-icon.ico').convert('RGBA').save('build/CodexDesk.icns')"
+          python -m PyInstaller --noconfirm CodexDesk.spec
+      - name: Open native arm64 app
+        run: |
+          bundle='dist/Codex Desk.app'
+          binary="$bundle/Contents/MacOS/DeskHost"
+          lipo -verify_arch arm64 "$binary"
+          codesign --verify --deep --strict "$bundle"
+          "$binary" >build/launch.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid"; then cat build/launch.log; exit 1; fi
+          kill "$pid"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" dist/CodexDesk-macOS-arm64.zip
+      - name: Attach macOS package to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python -c 'from version import APP_VERSION;print("v"+APP_VERSION)')
+          gh release upload "$tag" dist/CodexDesk-macOS-arm64.zip --clobber

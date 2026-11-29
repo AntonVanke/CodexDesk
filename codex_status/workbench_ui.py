@@ -1,14 +1,18 @@
-import ctypes
 from datetime import date, datetime
-from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve, QRect, QSize
+from PySide6.QtCore import Qt, Signal, QSize, QTimer
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
-    QWidget,QHBoxLayout,QVBoxLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,
-    QFrame,QScrollArea,QProgressBar,QDialog,QDialogButtonBox,QLineEdit,
-    QFormLayout,QMessageBox,QPlainTextEdit
+    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
+    QFrame, QScrollArea, QProgressBar, QDialog, QDialogButtonBox, QLineEdit, QSizePolicy,
+    QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView,
 )
 
+VALIDATION = {'online':'在线有效', 'present':'本机有会话，待在线验证', 'login':'需要登录', 'unknown':'暂未验证'}
+BILLING = 'https://chatgpt.com/#settings/Subscription'
 
-def plain(text='',role=None):
+
+def plain(text='', role=None):
     label=QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
@@ -16,8 +20,27 @@ def plain(text='',role=None):
     return label
 
 
+class ElidedLabel(QLabel):
+    def __init__(self, text='', role=None):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        if role:self.setObjectName(role)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.set_full_text(text)
+
+    def set_full_text(self, text):
+        self.full_text=text
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+        self.setText(self.fontMetrics().elidedText(text,Qt.TextElideMode.ElideRight,self.contentsRect().width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.set_full_text(self.full_text)
+
+
 def stamp(value):
-    return datetime.fromtimestamp(value).strftime('%m/%d %H:%M') if value else '未提供'
+    return datetime.fromtimestamp(value).strftime('%m/%d %H:%M') if value else '待读取'
 
 
 def remaining_color(percent):
@@ -27,6 +50,41 @@ def remaining_color(percent):
 def main_window(row):
     windows=[w for w in row.get('windows',[]) if w['bucket']=='codex']
     return max(windows,key=lambda w:w['minutes'] or 0,default={})
+
+
+def pill(text,role):
+    label=plain(text,role)
+    label.setWordWrap(False)
+    label.setSizePolicy(QSizePolicy.Policy.Maximum,QSizePolicy.Policy.Fixed)
+    return label
+
+
+def card(box,role='surface'):
+    frame=QFrame()
+    frame.setObjectName(role)
+    layout=QVBoxLayout(frame)
+    layout.setContentsMargins(16,12,16,14)
+    layout.setSpacing(7)
+    box.addWidget(frame)
+    return layout
+
+
+def row(box,title,value='',role='section'):
+    line=QHBoxLayout()
+    line.addWidget(ElidedLabel(title,role),1)
+    if value:line.addWidget(plain(value,'muted'))
+    box.addLayout(line)
+
+
+def subscription(row):
+    until=row.get('subscriptionUntil')
+    if until:
+        try:
+            return datetime.fromisoformat(until).astimezone().strftime('%Y-%m-%d %H:%M'), 'Codex 登录信息'
+        except (ValueError,TypeError):
+            pass
+    if row.get('expiry'):return row['expiry'],'手动记录'
+    return '查看订阅',''
 
 
 class Workbench(QWidget):
@@ -39,161 +97,280 @@ class Workbench(QWidget):
         self.selected=None
         self.busy=False
         self.list_sig=None
-        root=QHBoxLayout(self);root.setContentsMargins(0,0,0,0);root.setSpacing(18)
-        sidebar=QFrame();sidebar.setObjectName('settings');sidebar.setFixedWidth(254)
-        left=QVBoxLayout(sidebar);left.setContentsMargins(12,16,12,12)
-        left.addWidget(plain('账号','section'))
-        self.list=QListWidget();self.list.setFrameShape(QFrame.Shape.NoFrame)
-        self.list.setStyleSheet('QListWidget {background:transparent;outline:0} QListWidget::item {padding:9px 14px;border-radius:8px} QListWidget::item:selected {background:rgba(103,162,135,48);color:palette(text)}')
+        self.detail_sig=None
+        self.page_key=None
+        self.positions={}
+        self.expanded=set()
+        root=QHBoxLayout(self)
+        root.setContentsMargins(0,0,0,0)
+        root.setSpacing(20)
+        sidebar=QFrame()
+        sidebar.setObjectName('surface')
+        sidebar.setFixedWidth(222)
+        left=QVBoxLayout(sidebar)
+        left.setContentsMargins(10,14,10,12)
+        left.setSpacing(8)
+        head=QHBoxLayout()
+        head.addWidget(plain('账号','section'),1)
+        self.verify=QPushButton('验证账号')
+        self.verify.setObjectName('quiet')
+        self.verify.setToolTip('检查全部记录账号')
+        self.verify.clicked.connect(lambda:self.action.emit('verify',None))
+        head.addWidget(self.verify)
+        left.addLayout(head)
+        self.list=QListWidget()
+        self.list.setFrameShape(QFrame.Shape.NoFrame)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setSpacing(2)
         self.list.currentItemChanged.connect(self.choose)
-        self.mark=QFrame(self.list.viewport());self.mark.setStyleSheet('background:#42a97b;border-radius:2px')
-        self.mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.slide=QPropertyAnimation(self.mark,b'geometry',self);self.slide.setDuration(160)
-        self.slide.setEasingCurve(QEasingCurve.Type.OutCubic);self.mark.hide()
-        self.list.verticalScrollBar().valueChanged.connect(lambda:self.indicate(False))
-        left.addWidget(self.list)
+        left.addWidget(self.list,1)
         self.record=QPushButton('＋  记录当前账号')
-        self.record.clicked.connect(lambda:self.action.emit('record',None));left.addWidget(self.record)
+        self.record.clicked.connect(lambda:self.action.emit('record',None))
+        left.addWidget(self.record)
         root.addWidget(sidebar)
-        right=QVBoxLayout();root.addLayout(right,1)
-        self.name=plain('账号工作台','title');right.addWidget(self.name)
-        self.identity=plain('','muted');right.addWidget(self.identity)
-        bar=QHBoxLayout();self.tabs=[]
-        for i,text in enumerate(('概览','项目','交接')):
-            btn=QPushButton(text);btn.setCheckable(True);btn.clicked.connect(lambda _,i=i:self.tab(i))
-            bar.addWidget(btn);self.tabs.append(btn)
+        right=QVBoxLayout()
+        right.setSpacing(6)
+        root.addLayout(right,1)
+        self.name=ElidedLabel('账号工作台','title')
+        right.addWidget(self.name)
+        self.identity=ElidedLabel('','muted')
+        right.addWidget(self.identity)
+        bar=QHBoxLayout()
+        bar.setSpacing(4)
+        self.tabs=[]
+        for i,title in enumerate(('概览','项目','交接')):
+            button=QPushButton(title)
+            button.setObjectName('tab')
+            button.setCheckable(True)
+            button.clicked.connect(lambda _,i=i:self.tab(i))
+            bar.addWidget(button)
+            self.tabs.append(button)
         bar.addStretch()
-        self.edit=QPushButton('编辑');self.edit.clicked.connect(self.edit_account);bar.addWidget(self.edit)
-        self.switch=QPushButton('切换到此账号');self.switch.setObjectName('primary')
-        self.switch.clicked.connect(lambda:self.action.emit('switch',self.selected));bar.addWidget(self.switch)
+        self.switch=QPushButton('切换账号')
+        self.switch.setObjectName('primary')
+        self.switch.clicked.connect(lambda:self.action.emit('switch',self.selected))
+        bar.addWidget(self.switch)
+        self.edit=QPushButton('管理')
+        menu=QMenu(self.edit)
+        menu.addAction('编辑账号',self.edit_account)
+        menu.addAction('从列表移除',self.remove_account)
+        self.edit.setMenu(menu)
+        bar.addWidget(self.edit)
         right.addLayout(bar)
-        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget {background:transparent}')
-        right.addWidget(self.scroll,1);self.page=0;self.tab(0)
+        self.scroll=QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        QScroller.grabGesture(self.scroll.viewport(),QScroller.ScrollerGestureType.TouchGesture)
+        right.addWidget(self.scroll,1)
+        self.page=0
+        self.tab(0)
 
     def tab(self,index):
         self.page=index
-        for i,b in enumerate(self.tabs):b.setChecked(i==index)
+        for i,button in enumerate(self.tabs):button.setChecked(i==index)
         self.details()
 
-    def choose(self,item,previous):
+    def choose(self,item,_previous):
         if item:
             self.selected=item.data(Qt.ItemDataRole.UserRole)
-            self.indicate(True);self.details()
-
-    def indicate(self,animate):
-        item=self.list.currentItem()
-        if not item:return
-        rect=self.list.visualItemRect(item)
-        end=QRect(1,rect.top()+7,3,max(6,rect.height()-14))
-        self.slide.stop()
-        motion=ctypes.c_int()
-        ctypes.windll.user32.SystemParametersInfoW(0x1042,0,ctypes.byref(motion),0)
-        if animate and self.mark.isVisible() and motion.value:
-            self.slide.setStartValue(self.mark.geometry());self.slide.setEndValue(end);self.slide.start()
-        else:self.mark.setGeometry(end)
-        self.mark.show()
+            self.details()
 
     def show_state(self,data):
-        if data==self.data:return
-        previous=self.data.get('active')
+        previous=self.data['active']
         self.data=data
         if self.selected not in data['accounts'] or previous!=data['active']:
             self.selected=data['active'] or next(iter(data['accounts']),None)
-        sig=[]
-        for key,a in data['accounts'].items():
-            q=main_window(a).get('remaining')
-            sig.append((key,('●  ' if key==data['active'] else '')+a['name']+'  ·  '+a['space']+'\n'+
-                (a.get('plan') or '—')+('   '+str(q)+'%' if q is not None else '')+'   '+(stamp(a['updated']) if a.get('updated') else '待读取')))
-        layout_sig=(sig,self.busy,data.get('pending'),tuple(a.get('signed') for a in data['accounts'].values()))
-        if layout_sig!=self.list_sig:
-            self.list_sig=layout_sig;self.list.blockSignals(True);self.list.clear()
-            for key,title in sig:
-                item=QListWidgetItem();item.setData(Qt.ItemDataRole.UserRole,key);item.setSizeHint(QSize(220,65))
+        signature=[(key,a['name'],a.get('plan'),main_window(a).get('remaining'),a['recorded'],
+                    key==data['active'],a.get('space'),a.get('validation',{}).get('state')) for key,a in data['accounts'].items()]
+        if signature!=self.list_sig:
+            self.list_sig=signature
+            self.list.blockSignals(True)
+            self.list.clear()
+            for key,name,plan,remaining,recorded,current,space,valid in signature:
+                tile=QWidget()
+                tile.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                body=QVBoxLayout(tile)
+                body.setContentsMargins(10,7,8,8)
+                body.setSpacing(4)
+                body.addWidget(ElidedLabel(name,'section'))
+                badges=QHBoxLayout()
+                badges.setSpacing(4)
+                if current:badges.addWidget(pill('当前','currentPill'))
+                badges.addWidget(pill('已记录' if recorded else '临时','savedPill' if recorded else 'tempPill'))
+                badges.addStretch()
+                body.addLayout(badges)
+                meta='  ·  '.join(x for x in ((plan or '').upper(),f'{remaining}%' if remaining is not None else '',space) if x)
+                body.addWidget(ElidedLabel(meta,'muted'))
+                if valid:body.addWidget(ElidedLabel(VALIDATION[valid],'muted'))
+                item=QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole,key)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignLeft)
+                item.setSizeHint(QSize(1,tile.sizeHint().height()+4))
                 self.list.addItem(item)
-                row=QWidget();line=QHBoxLayout(row);line.setContentsMargins(10,2,3,2)
-                info=plain(title);info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents);line.addWidget(info,1)
-                if key!=data['active'] and data['accounts'][key].get('signed'):
-                    button=QPushButton('切换');button.setToolTip('切换到此账号')
-                    button.setEnabled(not self.busy and data.get('pending') in (None,key))
-                    button.clicked.connect(lambda _,k=key:self.action.emit('switch',k));line.addWidget(button)
-                self.list.setItemWidget(item,row)
+                self.list.setItemWidget(item,tile)
                 if key==self.selected:self.list.setCurrentItem(item)
-            self.list.blockSignals(False);self.indicate(False)
+            self.list.blockSignals(False)
         self.details()
 
+    def remove_account(self):
+        a=self.data['accounts'][self.selected]
+        if QMessageBox.question(self,'从列表移除',f'移除 {a["name"]}？项目、对话和账号记录会保留，再次记录即可恢复。')==QMessageBox.StandardButton.Yes:
+            self.action.emit('remove',self.selected)
+
     def details(self):
-        old=self.scroll.takeWidget()
-        if old:old.deleteLater()
-        panel=QWidget();box=QVBoxLayout(panel);box.setContentsMargins(2,10,6,6);box.setSpacing(10)
-        self.scroll.setWidget(panel)
         a=self.data['accounts'].get(self.selected,{})
         current=bool(self.selected and self.selected==self.data['active'])
-        self.name.setText(a.get('name','账号工作台'))
-        self.identity.setText('   ·   '.join(x for x in (a.get('email'),a.get('space'),
-            ('当前账号' if current else '待核对' if a.get('signed') is None else '已登录' if a['signed'] else '需登录') if a else '') if x))
         pending=self.data.get('pending')
+        self.name.set_full_text(a.get('name','账号工作台'))
+        email=a.get('email') if a.get('email')!=a.get('name') else ''
+        self.identity.set_full_text('   ·   '.join(x for x in (email,a.get('space'),
+            '当前账号' if current else '需要登录' if a.get('signed') is False else '') if x))
         self.switch.setVisible(bool(a) and (not current or pending==self.selected))
-        self.switch.setText('继续切换' if pending==self.selected else '切换到此账号')
+        self.switch.setText('继续切换' if pending==self.selected else '切换账号')
         self.switch.setEnabled(not self.busy and bool(a.get('signed')) and pending in (None,self.selected))
-        self.record.setEnabled(not self.busy and bool(self.data['active']))
-        self.edit.setEnabled(not self.busy and bool(a.get('recorded')))
-        self.record.setEnabled(not self.busy and bool(self.data['active']))
+        active=self.data['accounts'].get(self.data['active'],{})
+        self.record.setEnabled(not self.busy and bool(active) and not active.get('recorded'))
+        self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
+        self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
+        self.edit.setVisible(bool(a.get('recorded')))
+        self.edit.setEnabled(not self.busy)
+        key=(self.selected,self.page)
+        signature=(key,current,a,self.busy,pending,self.tasks if current and self.page==0 else None,
+                   self.data.get('jobs') if self.page==2 else None,self.selected in self.expanded)
+        if signature==self.detail_sig:return
+        self.detail_sig=signature
+        if self.page_key:self.positions[self.page_key]=self.scroll.verticalScrollBar().value()
+        self.page_key=key
+        old=self.scroll.takeWidget()
+        if old:old.deleteLater()
+        panel=QWidget()
+        panel.setObjectName('scrollContent')
+        box=QVBoxLayout(panel)
+        box.setContentsMargins(0,7,4,4)
+        box.setSpacing(9)
         if not a:
-            box.addWidget(plain('在 Codex 登录后，点击「记录当前账号」。'))
-            login=QPushButton('打开 Codex');login.clicked.connect(lambda:self.action.emit('login',None));box.addWidget(login);box.addStretch();return
-        if not current and a.get('signed') is False:
-            login=QPushButton('在 Codex 重新登录');login.clicked.connect(lambda:self.action.emit('login',None));box.addWidget(login)
-        if pending and current and not self.busy:
-            cancel=QPushButton('结束本次交接');cancel.clicked.connect(lambda:self.action.emit('cancel',None));box.addWidget(cancel)
-        if self.page==0:
-            hero=QFrame();hero.setObjectName('hero');card=QVBoxLayout(hero);card.setContentsMargins(16,12,16,14)
-            line=QHBoxLayout();line.addWidget(plain(a.get('plan') or '订阅等级待读取','section'));line.addStretch()
-            line.addWidget(plain('更新 '+stamp(a.get('updated')),'muted'));card.addLayout(line)
-            for w in a.get('windows',[]):
-                minutes=w['minutes'];period={300:'5 小时',10080:'7 天'}.get(minutes,f'{minutes} 分钟' if minutes else w['slot'])
-                line=QHBoxLayout();line.addWidget(plain(f"{w['bucket']} · {period}"));line.addStretch()
-                line.addWidget(plain(str(w['remaining'])+'%','section'));card.addLayout(line)
-                pb=QProgressBar();pb.setRange(0,100);pb.setValue(w['remaining']);pb.setTextVisible(False);pb.setFixedHeight(5)
-                pb.setStyleSheet('QProgressBar::chunk {background:'+remaining_color(w['remaining'])+';border-radius:2px}')
-                card.addWidget(pb);card.addWidget(plain(stamp(w['reset'])+' 重置','muted'))
-            box.addWidget(hero)
-            box.addWidget(plain('订阅到期   '+(a['expiry']+'（手动）' if a.get('expiry') else '未提供')))
-            n=a.get('available');box.addWidget(plain('重置卡   '+(f'{n} 张可用' if n is not None else '未提供'),'section'))
-            states={'available':'可用','consumed':'已使用','used':'已使用','expired':'已过期','redeemed':'已兑换'}
-            for c in a.get('credits',[]):
-                box.addWidget(plain((c.get('title') or '重置卡')+'  ·  '+states.get(c['status'],c['status'])+
-                    ('  ·  '+stamp(c['expiresAt'])+' 到期' if c.get('expiresAt') else '')))
-            if current:
-                box.addWidget(plain('当前对话','section'))
-                for t in self.tasks:
-                    box.addWidget(plain(t['title']+'  ·  '+t['activity']))
-                if not self.tasks:box.addWidget(plain('暂无进行中或未读对话','muted'))
-        elif self.page==1:
-            if current:
-                btn=QPushButton('补齐缺失项目');btn.setEnabled(not self.busy)
-                btn.clicked.connect(lambda:self.action.emit('projects',None));box.addWidget(btn)
-            for text in a.get('projectChanges',[]):box.addWidget(plain('已补齐  '+text))
-            for p in a.get('projects',[]):
-                box.addWidget(plain(p['name'],'section'))
-                box.addWidget(plain('  ·  '.join(r['path'] for r in p['roots']),'muted'))
-            if not a.get('projects'):box.addWidget(plain('暂无本机项目记录','muted'))
+            box.addWidget(plain('登录 Codex 后即可记录账号。','muted'))
+            login=QPushButton('打开 Codex')
+            login.clicked.connect(lambda:self.action.emit('login',None))
+            box.addWidget(login)
         else:
-            count=0
-            for job in reversed(self.data.get('jobs',[])):
-                if self.selected not in (job['source'],job['target']):continue
-                for item in job['items']:
-                    count+=1
-                    states={'saved':'已保存','held':'待切回','prepared':'待接续','starting':'正在创建','submitting':'正在接续','waiting':'等待处理','review':'需要核实','resumed':'已接续'}
-                    box.addWidget(plain(item['title']+'  ·  '+states.get(item['status'],item['status']),'section'))
-                    if item.get('reason'):box.addWidget(plain(item.get('question') or item['reason']))
-                    if current and item.get('recipient')==self.selected:
-                        if item.get('target'):
-                            btn=QPushButton('打开对话');btn.clicked.connect(lambda _,tid=item['target']:self.action.emit('open',tid));box.addWidget(btn)
-                        if item['status'] in ('waiting','review'):
-                            btn=QPushButton('查看并回复');btn.clicked.connect(lambda _,i=item:self.answer(i));box.addWidget(btn)
-            if not count:box.addWidget(plain('暂无对话交接','muted'))
+            if not current and a.get('signed') is False:
+                login=QPushButton('在 Codex 重新登录')
+                login.clicked.connect(lambda:self.action.emit('login',None))
+                box.addWidget(login)
+            if pending and current and not self.busy:
+                cancel=QPushButton('结束本次交接')
+                cancel.clicked.connect(lambda:self.action.emit('cancel',None))
+                box.addWidget(cancel)
+            if self.page==0:self.overview(box,a,current)
+            elif self.page==1:self.projects(box,a,current)
+            else:self.handovers(box,current)
         box.addStretch()
+        self.scroll.setWidget(panel)
+        value=self.positions.get(key,0)
+        self.scroll.verticalScrollBar().setValue(value)
+        QTimer.singleShot(0,panel,lambda:self.scroll.verticalScrollBar().setValue(value))
+
+    def overview(self,box,a,current):
+        hero=card(box,'hero')
+        row(hero,(a.get('plan') or '账号额度').upper(),'更新 '+stamp(a.get('updated')))
+        for w in a.get('windows',[]):
+            minutes=w['minutes']
+            period={300:'5 小时',10080:'7 天'}.get(minutes,f'{minutes} 分钟' if minutes else w['slot'])
+            line=QHBoxLayout()
+            line.addWidget(plain(f"{w['bucket']}  ·  {period}",'muted'),1)
+            line.addWidget(plain(f"{w['remaining']}%",'metric'))
+            hero.addLayout(line)
+            progress=QProgressBar()
+            progress.setRange(0,100)
+            progress.setValue(w['remaining'])
+            progress.setTextVisible(False)
+            progress.setFixedHeight(5)
+            progress.setStyleSheet('QProgressBar::chunk {background:'+remaining_color(w['remaining'])+';border-radius:2px}')
+            hero.addWidget(progress)
+            hero.addWidget(plain(stamp(w['reset'])+' 重置','muted'))
+        details=card(box)
+        value,source=subscription(a)
+        line=QHBoxLayout()
+        line.addWidget(plain('本期订阅有效至','section'),1)
+        if source:
+            label=plain(value)
+            label.setToolTip(source+(' · '+str(a['subscriptionChecked']) if source=='Codex 登录信息' and a.get('subscriptionChecked') else ''))
+            line.addWidget(label)
+            line.addWidget(pill('登录信息' if source=='Codex 登录信息' else '手动','savedPill'))
+        else:
+            billing=QPushButton('查看订阅 ↗')
+            billing.setToolTip('打开 ChatGPT 账号设置')
+            billing.clicked.connect(lambda:QDesktopServices.openUrl(QUrl(BILLING)))
+            line.addWidget(billing)
+        details.addLayout(line)
+        n=a.get('available')
+        row(details,'重置卡',f'{n} 张可用' if n is not None else '待读取')
+        states={'available':'可用','consumed':'已使用','used':'已使用','expired':'已过期','redeemed':'已兑换'}
+        for c in a.get('credits',[]):
+            row(details,(c.get('title') or '重置卡')+' · '+states.get(c['status'],c['status']),
+                stamp(c['expiresAt'])+' 到期' if c.get('expiresAt') else '','muted')
+        if a.get('validation'):
+            v=a['validation']
+            row(details,VALIDATION[v['state']],stamp(v['at']))
+        if current:
+            threads=card(box)
+            row(threads,'当前对话',str(len(self.tasks)))
+            for t in self.tasks:row(threads,t['title'],t['activity'],'normal')
+            if not self.tasks:threads.addWidget(plain('暂无进行中或未读对话','muted'))
+
+    def projects(self,box,a,current):
+        projects=a.get('projects',[])
+        header=QHBoxLayout()
+        header.addWidget(plain(f'本机项目  {len(projects)}','section'),1)
+        if current:
+            button=QPushButton('补齐缺失项目')
+            button.setEnabled(not self.busy)
+            button.clicked.connect(lambda:self.action.emit('projects',None))
+            header.addWidget(button)
+        box.addLayout(header)
+        for p in projects:
+            item=card(box)
+            row(item,p['name'],f"{len(p.get('threads',[]))} 个对话")
+            for root in p['roots']:item.addWidget(ElidedLabel(root['path'],'muted'))
+        if not projects:box.addWidget(plain('暂无本机项目记录','muted'))
+        changes=a.get('projectChanges',[])
+        if changes:
+            expanded=self.selected in self.expanded
+            history=QPushButton(('收起' if expanded else '展开')+f'同步记录 · {len(changes)} 项')
+            history.clicked.connect(self.toggle_history)
+            box.addWidget(history)
+            if expanded:
+                log=card(box)
+                for text in changes:log.addWidget(ElidedLabel(text,'muted'))
+
+    def toggle_history(self):
+        self.expanded.symmetric_difference_update({self.selected})
+        self.details()
+
+    def handovers(self,box,current):
+        count=0
+        for job in reversed(self.data.get('jobs',[])):
+            if self.selected not in (job['source'],job['target']):continue
+            for item in job['items']:
+                count+=1
+                detail=card(box)
+                states={'saved':'已保存','held':'待切回','prepared':'待接续','starting':'正在创建','submitting':'正在接续','waiting':'等待处理','review':'需要核实','resumed':'已接续'}
+                row(detail,item['title'],states.get(item['status'],item['status']))
+                if item.get('reason'):detail.addWidget(plain(item.get('question') or item['reason']))
+                if current and item.get('recipient')==self.selected:
+                    if item.get('target'):
+                        button=QPushButton('打开对话')
+                        button.clicked.connect(lambda _,tid=item['target']:self.action.emit('open',tid))
+                        detail.addWidget(button)
+                    if item['status'] in ('waiting','review'):
+                        button=QPushButton('查看并回复')
+                        button.clicked.connect(lambda _,i=item:self.answer(i))
+                        detail.addWidget(button)
+        if not count:card(box).addWidget(plain('暂无对话交接','muted'))
+
 
     def answer(self,item):
         dlg=QDialog(self);dlg.setWindowTitle('接续对话');layout=QVBoxLayout(dlg)

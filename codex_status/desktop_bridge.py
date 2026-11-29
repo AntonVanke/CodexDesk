@@ -1,13 +1,13 @@
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import threading
 import time
 import os
+import sys
 import uuid
 import struct
 
 from bleak import BleakClient, BleakScanner
-from winrt.windows.devices.bluetooth import BluetoothLEDevice, BluetoothAddressType, BluetoothLEPreferredConnectionParameters
 from send_usage import PACKET, CHARACTERISTIC
 from upgrade import upload_firmware, REVISION
 from pathlib import Path
@@ -15,11 +15,22 @@ from datetime import datetime
 from codex_tasks import CodexTasks
 from task_screen import TaskCarousel, pack_bitmap, render_model
 from workspace import Workspace
-from native_codex import RPC, open_desktop
-from pair_device import pair_with_pin, unpair
+from native_codex import RPC, open_desktop, open_url
 from version import version_tuple
 
 TASK_CHARACTERISTIC = 'cdc00003-7a2b-4f3d-9a10-145850000001'
+
+
+@asynccontextmanager
+async def initial_connection(address):
+    if sys.platform=='win32':
+        from winrt.windows.devices.bluetooth import BluetoothLEDevice, BluetoothAddressType, BluetoothLEPreferredConnectionParameters
+        with await BluetoothLEDevice.from_bluetooth_address_with_bluetooth_address_type_async(
+                int(address.replace(':',''),16),BluetoothAddressType.RANDOM) as device:
+            with device.request_preferred_connection_parameters(BluetoothLEPreferredConnectionParameters.throughput_optimized):
+                yield
+    else:
+        yield
 
 
 class DesktopBridge:
@@ -44,7 +55,8 @@ class DesktopBridge:
         self.sent_profile = None
         self.sent_model = None
         self.sent_alerts = None
-        self.desk=Workspace(Path(os.environ['LOCALAPPDATA'])/'CodexDesk', self.events.workspace.emit,
+        app_data=Path.home()/'Library/Application Support' if sys.platform=='darwin' else Path(os.environ['LOCALAPPDATA'])
+        self.desk=Workspace(app_data/'CodexDesk', self.events.workspace.emit,
             self.events.stage.emit,self.server_request)
         self.desk.current_tasks=lambda profile:CodexTasks().snapshot({'id':profile['workspace'],'user_id':profile['user']})['tasks']
         self.pending_requests={}
@@ -69,14 +81,18 @@ class DesktopBridge:
             try:
                 if action=='configure':
                     await self.desk.configure(*args)
+                elif action=='remove':
+                    self.desk.remove(args)
                 elif action=='open':
-                    os.startfile('codex://threads/'+str(uuid.UUID(args)))
+                    open_url('codex://threads/'+str(uuid.UUID(args)))
                 elif action=='login':
                     await open_desktop()
                 else:
                     async with RPC() as rpc:
                         if action=='switch':
                             await self.desk.switch(rpc,args)
+                        elif action=='verify':
+                            await self.desk.verify(rpc)
                         elif action=='cancel':
                             await self.desk.cancel(rpc)
                         elif action=='answer':
@@ -87,7 +103,8 @@ class DesktopBridge:
                             await self.desk.refresh(rpc,record=action=='record')
                     self.publish_quota()
                 self.events.stage.emit({'projects':'项目清单已同步','switch':'账号切换完成','record':'当前账号已记录',
-                                        'configure':'账号设置已保存','refresh':'账号清单已更新'}.get(action,''))
+                                        'configure':'账号设置已保存','refresh':'账号清单已更新',
+                                        'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成'}.get(action,''))
             except Exception as error:
                 self.events.stage.emit(str(error))
             finally:
@@ -178,7 +195,13 @@ class DesktopBridge:
                 timeout=15)
             if device is None:
                 raise RuntimeError('未找到对应屏幕')
-            await pair_with_pin(device.address, pin)
+            if sys.platform=='darwin':
+                # CoreBluetooth shows the system PIN sheet on authenticated GATT access.
+                async with BleakClient(device,timeout=60) as client:
+                    await asyncio.wait_for(client.read_gatt_char(CHARACTERISTIC),90)
+            else:
+                from pair_device import pair_with_pin
+                await pair_with_pin(device.address,pin)
             self.address=device.address
             self.events.paired.emit(device.address,identifier)
         except Exception as error:
@@ -197,7 +220,9 @@ class DesktopBridge:
                     await self.client.write_gatt_char(CHARACTERISTIC,b'CF',response=True)
             self.task.cancel()
             with suppress(asyncio.CancelledError):await self.task
-            await unpair(address)
+            if sys.platform=='win32':
+                from pair_device import unpair
+                await unpair(address)
             self.address=''
             self.events.paired.emit('','')
             self.task=self.loop.create_task(self.monitor())
@@ -382,18 +407,16 @@ class DesktopBridge:
     async def sync_initial(self, client, carousel):
         self.sent_profile = self.sent_quota = self.sent_model = self.sent_alerts = None
         self.last_frame = None
-        with await BluetoothLEDevice.from_bluetooth_address_with_bluetooth_address_type_async(
-                int(client.address.replace(':',''),16), BluetoothAddressType.RANDOM) as device:
-            with device.request_preferred_connection_parameters(BluetoothLEPreferredConnectionParameters.throughput_optimized):
-                async with self.io:
-                    await client.write_gatt_char(CHARACTERISTIC,b'CT'+struct.pack('<I',int(time.time())),response=True)
-                    await client.write_gatt_char(CHARACTERISTIC,b'CH',response=True)
-                    self.events.contact.emit(time.time())
-                await self.sync(client)
-                await self.apply_profile(client)
-                if client.services.get_characteristic(TASK_CHARACTERISTIC):
-                    await self.sync_panel(client, carousel)
-                await self.sync(client)
+        async with initial_connection(client.address):
+            async with self.io:
+                await client.write_gatt_char(CHARACTERISTIC,b'CT'+struct.pack('<I',int(time.time())),response=True)
+                await client.write_gatt_char(CHARACTERISTIC,b'CH',response=True)
+                self.events.contact.emit(time.time())
+            await self.sync(client)
+            await self.apply_profile(client)
+            if client.services.get_characteristic(TASK_CHARACTERISTIC):
+                await self.sync_panel(client, carousel)
+            await self.sync(client)
 
     async def task_updates(self, client, carousel):
         try:
@@ -418,7 +441,8 @@ class DesktopBridge:
                     await self.wait(3600)
                     continue
                 self.events.connection.emit('正在连接', self.address)
-                async with BleakClient(self.address, timeout=20, winrt={'use_cached_services': False},
+                async with BleakClient(self.address, timeout=20,
+                                       **({'winrt':{'use_cached_services':False}} if sys.platform=='win32' else {}),
                                        disconnected_callback=lambda _: self.loop.call_soon_threadsafe(self.wake.set)) as client:
                     self.client=client
                     self.events.connection.emit('已连接', self.address)

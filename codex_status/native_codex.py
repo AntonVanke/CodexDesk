@@ -3,6 +3,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import plistlib
+import webbrowser
+from version import APP_VERSION
 import xml.etree.ElementTree as ET
 from functools import cache
 import psutil
@@ -10,6 +14,15 @@ import psutil
 
 @cache
 def desktop_paths():
+    if sys.platform=='darwin':
+        for bundle in (Path('/Applications/Codex.app'),Path.home()/'Applications/Codex.app'):
+            info=bundle/'Contents/Info.plist'
+            if info.is_file():
+                config=plistlib.loads(info.read_bytes())
+                for cli in (bundle/'Contents/Resources/codex', bundle/'Contents/Resources/bin/codex'):
+                    if cli.is_file():
+                        return cli,bundle,config['CFBundleIdentifier']
+        raise RuntimeError('请先将 Codex.app 安装到“应用程序”')
     command = "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1) | Select-Object InstallLocation,PackageFamilyName | ConvertTo-Json -Compress"
     result = subprocess.check_output(['powershell.exe', '-NoProfile', '-Command', command],
                                      creationflags=subprocess.CREATE_NO_WINDOW, timeout=12)
@@ -22,7 +35,17 @@ def desktop_paths():
 
 
 async def close_desktop():
-    _, executable, _ = await asyncio.to_thread(desktop_paths)
+    _, executable, appid = await asyncio.to_thread(desktop_paths)
+    if sys.platform=='darwin':
+        from AppKit import NSRunningApplication
+        apps=NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid)
+        for app in apps:
+            if not app.terminate():
+                raise RuntimeError('Codex 未接受退出请求')
+        async with asyncio.timeout(30):
+            while any(not app.isTerminated() for app in apps):
+                await asyncio.sleep(.25)
+        return
     targets = [p.pid for p in psutil.process_iter(['exe', 'cmdline'])
                if p.info['exe'] and Path(p.info['exe']) == executable and
                not any(a.startswith('--type=') for a in (p.info['cmdline'] or []))]
@@ -65,8 +88,18 @@ def close_process(pid):
 
 
 async def open_desktop():
-    _, _, appid = await asyncio.to_thread(desktop_paths)
-    os.startfile('shell:AppsFolder\\'+appid)
+    _, bundle, appid = await asyncio.to_thread(desktop_paths)
+    if sys.platform=='darwin':
+        await asyncio.to_thread(subprocess.run,['/usr/bin/open','-a',str(bundle)],check=True)
+    else:
+        os.startfile('shell:AppsFolder\\'+appid)
+
+
+def open_url(url):
+    if sys.platform=='darwin':
+        subprocess.run(['/usr/bin/open',url],check=True)
+    else:
+        os.startfile(url)
 
 
 class RPCError(RuntimeError):
@@ -83,11 +116,11 @@ class RPC:
     async def __aenter__(self):
         exe, _, _ = await asyncio.to_thread(desktop_paths)
         self.proc = await asyncio.create_subprocess_exec(str(exe), 'app-server', '--stdio',
-            creationflags=subprocess.CREATE_NO_WINDOW, stdin=asyncio.subprocess.PIPE,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=64*1024*1024)
         self.reader = asyncio.create_task(self.read())
         try:
-            await self.call('initialize', {'clientInfo': {'name':'codex_desk','version':'2.0.0'},
+            await self.call('initialize', {'clientInfo': {'name':'codex_desk','version':APP_VERSION},
                                            'capabilities': {'experimentalApi': True}})
             await self.send({'method':'initialized'})
         except BaseException:
@@ -155,7 +188,7 @@ class RPC:
         url=result['auth_url']
         if urlsplit(url).scheme!='https':
             raise ValueError('登录地址必须使用 HTTPS')
-        os.startfile(url)
+        webbrowser.open(url)
         async with asyncio.timeout(300):
             while result['login_id'] not in self.logins:
                 await asyncio.sleep(.25)

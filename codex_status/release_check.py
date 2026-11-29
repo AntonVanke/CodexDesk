@@ -1,4 +1,5 @@
 import json
+import sys
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -55,7 +56,8 @@ class ReleaseCheck(QObject):
     def manifest_received(self, manifest):
         tag='v'+manifest['app']['version']
         self.found.emit({'url':RELEASE_ROOT+'/tag/'+tag,'tag':tag,
-            **{kind:{'version':manifest[kind]['version'],'url':RELEASE_ROOT+'/download/'+tag+'/'+manifest[kind]['asset']}
+            **{kind:{'version':manifest[kind]['version'],'url':RELEASE_ROOT+'/download/'+tag+'/'+manifest[kind][
+                'macArmAsset' if kind=='app' and sys.platform=='darwin' and 'macArmAsset' in manifest[kind] else 'asset']}
                for kind in ('app','firmware')}})
 
     def stop(self):

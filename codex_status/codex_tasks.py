@@ -141,7 +141,7 @@ class CodexTasks:
         if time.monotonic()>=self.server_check:
             self.servers=[]
             for process in psutil.process_iter(['name']):
-                if (process.info['name'] or '').lower()=='codex.exe':
+                if (process.info['name'] or '').lower() in ('codex','codex.exe'):
                     try:
                         if 'app-server' in process.cmdline():self.servers.append(process.create_time())
                     except (psutil.AccessDenied,psutil.NoSuchProcess):

@@ -9,6 +9,7 @@ import time
 import uuid
 
 from native_codex import RPC, RPCError, close_desktop, open_desktop
+from account import read_account
 
 
 def roots_key(roots):
@@ -36,6 +37,8 @@ async def identities(rpc):
 
 async def quota_details(rpc, profile):
     who=await rpc.call('account/read')
+    if not who.get('account'):
+        raise RPCError('401 · 需要登录')
     result=await rpc.call('account/rateLimits/read')
     routed=(who.get('workspaceRouting') or {}).get('chatgptAccountId')
     if any(value and value!=profile['workspace'] for value in (routed,result.get('accountId'))) or (
@@ -50,8 +53,12 @@ async def quota_details(rpc, profile):
                 windows.append(dict(bucket=name, slot=slot, minutes=win.get('windowDurationMins'),
                     remaining=round(100-win['usedPercent']), reset=win.get('resetsAt')))
     cards=result.get('rateLimitResetCredits') or {}
-    return dict(plan=(who.get('account') or {}).get('planType'),windows=windows,
-                available=cards.get('availableCount'),credits=cards.get('credits') or [],updated=time.time())
+    details=dict(plan=(who.get('account') or {}).get('planType'),windows=windows,
+                 available=cards.get('availableCount'),credits=cards.get('credits') or [],updated=time.time())
+    local=await asyncio.to_thread(read_account)
+    if local and (local['id'],local['user_id'])==(profile['workspace'],profile['user']):
+        details.update(subscriptionUntil=local.get('subscriptionUntil'),subscriptionChecked=local.get('subscriptionChecked'))
+    return details
 
 
 class Workspace:
@@ -59,6 +66,7 @@ class Workspace:
         self.root=Path(root)
         self.path=self.root/'workspace.json'
         self.state=json.loads(self.path.read_bytes()) if self.path.exists() else {'accounts':{},'jobs':[]}
+        self.removed=self.state.setdefault('removedAccounts',{})
         self.active=None
         self.sessions={}
         self.checked=False
@@ -122,7 +130,8 @@ class Workspace:
             return
         accounts=self.state['accounts']
         if record:
-            accounts.setdefault(active,{})
+            if active not in accounts:
+                accounts[active]=self.removed.pop(active,{})
         for key in sessions.keys() & accounts.keys():
             accounts[key].update(sessions[key])
         if active in accounts:
@@ -201,6 +210,39 @@ class Workspace:
         self.save()
         self.emit()
 
+    def remove(self,key):
+        if any(not j.get('finished') and key in (j['source'],j['target']) for j in self.state['jobs']):
+            raise RuntimeError('请先完成或结束此账号的交接')
+        self.removed[key]=self.state['accounts'].pop(key)
+        if key==self.active and self.live:
+            self.live={k:v for k,v in self.live.items() if k not in ('group','expiry','validation')}
+        self.save()
+        self.emit()
+
+    async def verify(self,rpc):
+        accounts=self.state['accounts']
+        active,sessions=membership(await rpc.call('accountSession/list',{'refreshWorkspaceMetadata':True}))
+        self.sessions=sessions
+        self.checked=True
+        checked=time.time()
+        for key,row in accounts.items():
+            state='present' if key in sessions else 'login'
+            if key==active:
+                try:
+                    quota=await quota_details(rpc,sessions[key])
+                    if (await identities(rpc))[0]!=key:
+                        raise RuntimeError('账号已变化')
+                except (RPCError,ConnectionError,TimeoutError,RuntimeError) as error:
+                    state='login' if any(v in str(error).lower() for v in ('401','unauthorized','invalid_grant','token_revoked')) else 'unknown'
+                else:
+                    state='online'
+                    row.update(quota)
+                    if self.active==key and self.live:self.live.update(quota)
+            row['validation']={'state':state,'at':checked}
+            if key==self.active and self.live:self.live['validation']=row['validation']
+        self.save()
+        self.emit()
+
     async def capture(self,rpc,source):
         owned=await self.owned_threads(rpc)
         local={t['id']:t for t in await asyncio.to_thread(self.current_tasks,self.sessions[source]) if t['active'] or t.get('questions')}
@@ -262,7 +304,7 @@ class Workspace:
             if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
             if not source:raise RuntimeError('请先登录 Codex')
             self.progress('保存对话')
-            await self.refresh(rpc,record=True,detail=False)
+            await self.refresh(rpc,record=source not in self.removed,detail=False)
             items=await self.capture(rpc,source)
             job=dict(source=source,target=key,items=items,phase='saved',finished=False)
             self.state['jobs'].append(job)
@@ -291,7 +333,7 @@ class Workspace:
         group=self.state['accounts'][key].get('group')
         for previous in self.state['jobs']:
             same=previous['source']==key
-            shared=group and group==self.state['accounts'][previous['source']].get('group')
+            shared=group and group==self.state['accounts'].get(previous['source'],{}).get('group')
             for item in previous['items']:
                 if item['status'] not in ('saved','held','starting','submitting','prepared'):
                     continue
@@ -393,9 +435,9 @@ class Workspace:
         key,_=await identities(rpc)
         if not key or key!=self.active:raise RuntimeError('请刷新当前账号')
         accounts=self.state['accounts']
-        group=accounts[key].get('group')
+        group=accounts.get(key,{}).get('group')
         item=next((i for j in reversed(self.state['jobs'])
-                   if j['source']==key or (group and accounts[j['source']].get('group')==group)
+                   if j['source']==key or (group and accounts.get(j['source'],{}).get('group')==group)
                    for i in j['items'] if i.get('messageId')==message_id and
                    i.get('recipient')==key and i['status'] in ('waiting','review')),None)
         if not item:raise RuntimeError('这条交接记录不属于当前共享组')

@@ -1,10 +1,12 @@
 import math
+import sys
 
 from PySide6.QtCore import Qt, QRect
 from PySide6.QtGui import QImage, QPainter, QFont, QFontMetrics
 
 
 WIDTH, HEIGHT = 248, 160
+SCREEN_FONT='PingFang SC' if sys.platform=='darwin' else 'Microsoft YaHei UI'
 
 
 def pack_bitmap(data):
@@ -67,7 +69,7 @@ def render_panel(snapshot, page, pages, question, questions, selected=None):
     painter.setPen(Qt.GlobalColor.white)
 
     def text(x, y, width, value, size=14, bold=False):
-        font = QFont('Microsoft YaHei UI')
+        font = QFont(SCREEN_FONT)
         font.setPixelSize(size)
         font.setBold(bold)
         font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
@@ -85,7 +87,7 @@ def render_panel(snapshot, page, pages, question, questions, selected=None):
         text(0, 28, 196, task['title'], 13)
         if len(questions)>1:
             text(205, 28, 43, f'{index+1}/{len(questions)}', 13)
-        font = QFont('Microsoft YaHei UI')
+        font = QFont(SCREEN_FONT)
         font.setPixelSize(17)
         font.setBold(True)
         font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
@@ -137,7 +139,7 @@ def render_model(task):
     image = QImage(136, 32, QImage.Format.Format_Mono)
     image.setColor(0, 0xff000000); image.setColor(1, 0xffffffff); image.fill(0)
     painter = QPainter(image); painter.setPen(Qt.GlobalColor.white)
-    font = QFont('Microsoft YaHei UI'); font.setPixelSize(12)
+    font = QFont(SCREEN_FONT); font.setPixelSize(12)
     font.setStyleStrategy(QFont.StyleStrategy.NoAntialias); painter.setFont(font)
     if task:
         effort = {'minimal': '极低', 'low': '低', 'medium': '中', 'high': '高',

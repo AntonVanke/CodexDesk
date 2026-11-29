@@ -17,4 +17,6 @@ def read_account():
     payload = json.loads(base64.urlsafe_b64decode(encoded+'='*(-len(encoded)%4)))
     identity = payload['https://api.openai.com/auth']
     return {'id': identity['chatgpt_account_id'], 'user_id': identity['chatgpt_user_id'],
-            'name': payload['name'], 'email': payload['email']}
+            'name': payload.get('name',''), 'email': payload.get('email',''),
+            'subscriptionUntil': identity.get('chatgpt_subscription_active_until'),
+            'subscriptionChecked': identity.get('chatgpt_subscription_last_checked')}

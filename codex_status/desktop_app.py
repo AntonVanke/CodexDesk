@@ -1,4 +1,6 @@
 import os
+import getpass
+import plistlib
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +23,8 @@ from release_check import ReleaseCheck
 from version import APP_VERSION, FIRMWARE_VERSION, version_tuple
 
 ASSETS = (Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(__file__).resolve().parent)/'assets'
+UI_FONT='PingFang SC' if sys.platform=='darwin' else 'Microsoft YaHei UI'
+LOGIN_AGENT=Path.home()/'Library/LaunchAgents/io.github.antonvanke.codexdesk.plist'
 
 
 class Events(QObject):
@@ -112,7 +116,25 @@ QMenu::item:selected { background: #e9f2eb; }
 QSlider::groove:horizontal { height: 4px; background: #d4e5d8; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #347b59; border-radius: 2px; }
 QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: #347b59; border-radius: 7px; }
-'''.replace('@CHECK_ICON@',(ASSETS/'check.svg').as_posix())
+QFrame#surface { background:#ffffff; border:1px solid #dfe6e0; border-radius:14px; }
+QLabel#metric { font-size:28px; font-weight:700; color:#244939; }
+QLabel#currentPill, QLabel#savedPill, QLabel#tempPill { border-radius:6px; padding:2px 7px; font-size:11px; font-weight:600; }
+QLabel#currentPill { background:#d4eedc; color:#215d3f; }
+QLabel#savedPill { background:#e1eafa; color:#315895; }
+QLabel#tempPill { background:#f8e9ce; color:#81531c; }
+QListWidget, QScrollArea, QWidget#scrollContent, QScrollArea > QWidget > QWidget { background:transparent; border:none; outline:0; }
+QListWidget::item { padding:0; border:1px solid transparent; border-radius:10px; }
+QListWidget::item:hover { background:#f5f7f5; }
+QListWidget::item:selected { background:#e9f2eb; border-color:#baccc0; }
+QPushButton#tab, QPushButton#quiet { background:transparent; padding:6px 11px; color:#547766; }
+QPushButton#tab:checked { background:#d4e5d8; color:#244939; font-weight:600; }
+QPushButton#quiet:hover, QPushButton#tab:hover { background:#e2ebe4; }
+QScrollBar:vertical { background:transparent; width:7px; margin:3px 1px; }
+QScrollBar::handle:vertical { background:#baccc0; border-radius:3px; min-height:28px; }
+QScrollBar::handle:vertical:hover { background:#71827b; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
+'''.replace('@CHECK_ICON@',(ASSETS/'check.svg').as_posix()).replace('Microsoft YaHei UI',UI_FONT)
 
 
 def label(text, name=None):
@@ -158,7 +180,8 @@ class Window(QWidget):
         self.setMinimumSize(790,540)
         self.resize(900,640)
         self.settings = QSettings('CodexDesk', 'Desktop')
-        self.startup = QSettings(r'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', QSettings.Format.NativeFormat)
+        if sys.platform=='win32':
+            self.startup = QSettings(r'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', QSettings.Format.NativeFormat)
         self.address = self.settings.value('device/address', '')
         self.device_name = self.settings.value('device/name', 'CodexDesk')
         self.device_id = self.settings.value('device/id', '')
@@ -181,6 +204,7 @@ class Window(QWidget):
         self.device_version = None
         self.release = None
         self.dark = self.effective_theme()==1
+        self.glass=None
         self.build_ui()
         self.events = Events()
         self.bridge = DesktopBridge(self.events, self.address, self.screen_profile())
@@ -228,6 +252,10 @@ class Window(QWidget):
         self.timer.start(1000)
         QApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)
         self.apply_theme()
+        if sys.platform=='darwin':
+            from mac_glass import GlassWindow
+            self.glass=GlassWindow(self)
+            self.apply_theme()
         self.bridge.start()
         self.update_check=ReleaseCheck(self)
         self.update_check.checking.connect(self.checking_updates)
@@ -240,7 +268,11 @@ class Window(QWidget):
         painter=QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor('#34463e' if self.dark else '#dce7df'),1))
-        painter.setBrush(QColor('#141e1a' if self.dark else '#f6f8f7'))
+        if self.glass and not self.glass.opaque:
+            painter.setBrush(self.glass.brush(self.rect(),self.dark))
+            painter.setPen(QPen(QColor(225,248,255,80 if self.dark else 210),1))
+        else:
+            painter.setBrush(QColor('#141e1a' if self.dark else '#f6f8f7'))
         painter.drawRoundedRect(self.rect().adjusted(1,1,-1,-1),20,20)
 
     def mousePressEvent(self,event):
@@ -256,7 +288,12 @@ class Window(QWidget):
         heading.addStretch()
         self.badge = label('准备连接', 'badge')
         self.badge.hide()
-        self.settings_button=QPushButton('\ue713')
+        self.accessory_dot=QLabel()
+        self.accessory_dot.setFixedSize(8,8)
+        self.accessory_dot.setAccessibleName('蓝牙小屏同步状态')
+        self.accessory_dot.setToolTip('小屏 · 未连接')
+        heading.addWidget(self.accessory_dot,alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.settings_button=QPushButton('⚙' if sys.platform=='darwin' else '\ue713')
         self.settings_button.setObjectName('settingsControl')
         self.settings_button.setFixedSize(27,28)
         self.settings_button.setToolTip('设置')
@@ -300,6 +337,7 @@ class Window(QWidget):
         self.sync_button.hide()
         self.status = label('', 'muted')
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.hide()
         layout.addWidget(self.status)
 
         self.preferences=FramelessDialog(self)
@@ -314,8 +352,8 @@ class Window(QWidget):
         heading=QHBoxLayout();heading.addWidget(label('设置','title'));heading.addStretch()
         close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
         close.clicked.connect(self.preferences.reject);heading.addWidget(close);controls.addLayout(heading)
-        self.startup_check=QCheckBox('登录 Windows 时启动')
-        self.startup_check.setChecked(self.startup.contains('CodexDesk'))
+        self.startup_check=QCheckBox('登录时启动')
+        self.startup_check.setChecked(LOGIN_AGENT.is_file() if sys.platform=='darwin' else self.startup.contains('CodexDesk'))
         controls.addWidget(self.startup_check)
         self.sync_button.setText('刷新当前账号')
         controls.addWidget(self.sync_button)
@@ -394,6 +432,7 @@ class Window(QWidget):
 
     def operation_status(self,text):
         self.status.setText(text)
+        self.status.setVisible(bool(text))
 
     def native_request(self,token,method,params):
         result=None
@@ -436,7 +475,7 @@ class Window(QWidget):
     def screen_profile(self):
         image=QImage(168,24,QImage.Format.Format_Mono)
         image.setColor(0,0xff000000);image.setColor(1,0xffffffff);image.fill(0)
-        font=QFont('Microsoft YaHei UI');font.setPixelSize(20)
+        font=QFont(UI_FONT);font.setPixelSize(20)
         font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
         painter=QPainter(image);painter.setFont(font);painter.setPen(Qt.GlobalColor.white)
         name=QFontMetrics(font).elidedText(self.username,Qt.TextElideMode.ElideRight,168)
@@ -460,11 +499,15 @@ class Window(QWidget):
             '#eef4ef':'#24362b','#edf2ee':'#2c4134','#e2ebe4':'#3b5143','#d5e3da':'#47614f',
             '#9ba8a0':'#65776b','#baccc0':'#557460','#dfe6e0':'#34463a',
             '#bd454f':'#ff969e','#fbecef':'#45272d'}
+        colors.update({'#d4eedc':'#263f34','#215d3f':'#aae2bc','#e1eafa':'#2a384f','#315895':'#b2d1ff',
+                       '#f8e9ce':'#473a27','#81531c':'#f6cf90'})
         style = STYLE
         if self.dark:
             style = re.sub(r'#[0-9a-f]{6}',lambda m:colors.get(m.group(),m.group()),style)
             style = style.replace('background: white','background: #1b2821')
             style += 'QPushButton#primary { color: #ffffff; }'
+        if self.glass:
+            style+=self.glass.stylesheet(self.dark)
         QApplication.instance().setStyleSheet(style)
         self.refresh_state_colors()
         self.update()
@@ -506,6 +549,7 @@ class Window(QWidget):
 
     def connection_changed(self, state, address):
         self.badge.setText(state)
+        self.accessory_dot.setToolTip('小屏 · '+state)
         self.device_address.setText(('已连接 · '+self.device_id) if state=='已连接' and self.device_id else state if address else '配对码显示在屏幕二维码下方')
         self.pair_button.setEnabled(state!='配对中' and not self.upgrading)
         self.pair_input.setEnabled(state!='配对中' and not self.upgrading)
@@ -527,12 +571,13 @@ class Window(QWidget):
             'success':'#27815c','waiting':'#b4730b','unread':'#3475c6','error':'#c04450','muted':'#71827b'}
         state={'已连接':'success','正在连接':'unread','配对中':'unread','请升级固件':'waiting','升级中':'waiting'}.get(self.badge.text(),'muted')
         color=colors[state]
+        self.accessory_dot.setStyleSheet('background:'+color+';border-radius:4px;')
         self.badge.setStyleSheet(f'color:{color};background:rgba({QColor(color).red()},{QColor(color).green()},{QColor(color).blue()},24);')
         self.status.setStyleSheet(f'color:{colors[self.status_kind]};')
 
     def set_status(self, text, kind='muted'):
-        self.status_kind=kind
-        self.status.setText(text)
+        self.device_address.setText(text)
+        self.accessory_dot.setToolTip('小屏 · '+text)
         self.refresh_state_colors()
 
     def account_changed(self, account):
@@ -668,12 +713,13 @@ class Window(QWidget):
         self.sync_button.setText('手动同步')
         self.unpair_button.setEnabled(bool(self.address))
         self.set_status('升级完成 · v'+detail if success else '升级未完成','success' if success else 'error')
-        self.status.setToolTip('' if success else detail)
+        self.device_address.setToolTip('' if success else detail)
 
     def contacted(self, when):
         self.last_contact=when
         if self.badge.text()=='离线':
             self.connection_changed('已连接',self.address)
+        self.accessory_dot.setToolTip('小屏 · 最近同步 '+datetime.fromtimestamp(when).strftime('%H:%M:%S'))
 
     def change_brightness(self, value):
         self.brightness=value
@@ -682,6 +728,16 @@ class Window(QWidget):
         self.bridge.set_profile(self.screen_profile())
 
     def change_startup(self, enabled):
+        if sys.platform=='darwin':
+            if enabled:
+                command=[sys.executable]
+                if not getattr(sys,'frozen',False):command.append(str(Path(__file__).resolve()))
+                LOGIN_AGENT.parent.mkdir(parents=True,exist_ok=True)
+                LOGIN_AGENT.write_bytes(plistlib.dumps({'Label':'io.github.antonvanke.codexdesk',
+                    'ProgramArguments':command+['--background'],'RunAtLoad':True}))
+            else:
+                LOGIN_AGENT.unlink(missing_ok=True)
+            return
         if enabled:
             command = [os.environ.get('CODEXDESK_LAUNCHER',sys.executable), '--background'] if getattr(sys, 'frozen', False) else [
                 str(Path(sys.executable).with_name('pythonw.exe')), str(Path(__file__).resolve()), '--background']
@@ -695,7 +751,8 @@ class Window(QWidget):
         self.pair_button.setEnabled(True)
         self.unpair_button.setEnabled(bool(self.address) and not self.upgrading)
         self.set_status(message,'error')
-        self.status.setToolTip(detail)
+        self.device_address.setToolTip(detail)
+        self.accessory_dot.setToolTip('小屏 · '+message+'\n'+detail)
 
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -734,8 +791,8 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setStyle('Fusion')
     app.setStyleSheet(STYLE)
-    app.setFont(QFont('Microsoft YaHei UI', 10))
-    server_name = 'CodexDesk-2-' + os.environ['USERNAME']
+    app.setFont(QFont(UI_FONT, 10))
+    server_name = 'CodexDesk-2-' + getpass.getuser()
     existing = QLocalSocket()
     existing.connectToServer(server_name)
     if existing.waitForConnected(200):

@@ -1,18 +1,18 @@
 # Codex Desk
 
-Windows 上的 Codex 多账号工作台。记录当前登录账号，查看订阅、额度窗口、重置卡、项目和对话。DA14585 蓝牙小屏是可选附件。
+适用于 Windows x64 和 Apple Silicon Mac 的 Codex 多账号工作台。记录当前登录账号，查看订阅、额度窗口、重置卡、项目和对话。DA14585 蓝牙小屏是可选附件。
 
-[下载 Windows 应用与屏幕固件](https://github.com/AntonVanke/CodexDesk/releases)
+[下载 Windows 应用、Mac 应用与屏幕固件](https://github.com/AntonVanke/CodexDesk/releases)
 
 ## 使用
 
-1. 登录 Windows 版 Codex，打开 `CodexDesk.exe`，点击「记录当前账号」。在 Codex 中加入其他登录账号后，可分别记录。个人空间和团队工作区分别列出。
-2. 点击账号查看缓存清单。当前账号自动刷新。订阅到期日可在「编辑」中手动填写。
+1. 登录 Codex 桌面版。Windows 打开 `CodexDesk.exe`，Mac 解压后把 `Codex Desk.app` 拖入「应用程序」。点「记录当前账号」即可加入列表。绿色徽章表示当前账号，蓝色表示已记录，琥珀色表示临时。
+2. 点击「验证账号」检查所有记录账号。当前账号通过在线额度查询验证，其他账号显示本机会话状态。本期订阅有效期来自匹配当前账号和工作区的 Codex 登录信息。缺少日期时可打开账单或在「管理 → 编辑账号」手动记录。「管理 → 从列表移除」保留数据，再次记录可恢复。
 3. 需要互通的账号填写相同的共享组名称。「切换」会保存进行中的本地对话、正常退出 Codex、切换原生登录会话并重新打开桌面端。等待审批、回答或操作结果待核实的对话在「交接」中处理。
 4. 「项目 → 补齐缺失项目」按本机目录恢复项目和目标账号可访问的对话。项目目录需保留在原位置。
 5. 小屏通过「设置 → 附件 · 蓝牙小屏」配对。输入屏幕显示的完整配对码即可连接。可在附件中调整亮度、样式或手动升级固件。
 
-账号清单及交接摘要保存在当前 Windows 用户的 `%LOCALAPPDATA%/CodexDesk/workspace.json`；登录凭据由 Codex 管理。应用常驻系统托盘，右键可退出。发布包首次运行展开本地运行库，再次启动可复用。应用只检查 GitHub 更新，下载和安装均由用户发起。
+账号清单及交接摘要保存在 Windows 的 `%LOCALAPPDATA%/CodexDesk/workspace.json` 或 Mac 的 `~/Library/Application Support/CodexDesk/workspace.json`。Mac 首次配对时在系统弹窗输入小屏 PIN。如需清理 Mac 的系统绑定，可在「系统设置 → 蓝牙」忽略设备。Windows 托盘与 Mac 菜单栏均可退出应用。应用只检查 GitHub 更新，下载和安装均由用户发起。
 
 ## 换电脑与解绑
 
