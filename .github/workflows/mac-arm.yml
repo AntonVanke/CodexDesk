@@ -1,5 +1,9 @@
-name: macOS Apple Silicon
-on: workflow_dispatch
+name: Desktop release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['codex_status/**', '.github/workflows/mac-arm.yml']
 permissions:
   contents: write
 jobs:
@@ -50,9 +54,52 @@ jobs:
           if ! kill -0 "$pid"; then cat build/launch.log; exit 1; fi
           kill "$pid"
           ditto -c -k --sequesterRsrc --keepParent "$bundle" dist/CodexDesk-macOS-arm64.zip
-      - name: Attach macOS package to the release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-arm64
+          path: codex_status/dist/CodexDesk-macOS-arm64.zip
+          compression-level: 0
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: codex_status
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r ../requirements-dev.txt
+      - name: Bundle Windows app and firmware
+        run: |
+          New-Item -ItemType Directory -Force build
+          Invoke-WebRequest https://github.com/AntonVanke/CodexDesk/releases/download/v2.0.0/codex_status.img -OutFile build/codex_status.img
+          if ((Get-FileHash build/codex_status.img).Hash -ne '36F73E8C6877174D6DB0D996A1DDB00505BC08D429DFFF41B9E38C8D8099D69E') { throw 'Firmware checksum mismatch' }
+          python -m PyInstaller --noconfirm CodexDesk.spec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: codex_status/dist/CodexDesk.exe
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: codex_status/build/codex_status.img
+  release:
+    needs: [package, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish desktop apps and firmware
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(python -c 'from version import APP_VERSION;print("v"+APP_VERSION)')
-          gh release upload "$tag" dist/CodexDesk-macOS-arm64.zip --clobber
+          tag=v$(jq -r .app.version codex_status/update.json)
+          gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
+            --title "Codex Desk ${tag} · Windows / Mac" \
+            --notes 'Windows x64 与 Apple Silicon Mac 双平台发布。账号徽章、验证、保留数据的移除、本期订阅有效期、折叠的项目同步记录和蓝牙状态圆点。Mac 使用原生玻璃材质，支持减少透明度与动态效果。Mac 安装包为 ad hoc 签名，未经 Apple 公证。内置屏幕固件 v1.6.0。'
