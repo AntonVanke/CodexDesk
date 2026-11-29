@@ -8,18 +8,19 @@ import time
 import re
 from datetime import datetime, timezone, timedelta
 
-from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices, QCursor
+from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl, QEvent
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QPushButton, QComboBox, QSpinBox, QCheckBox, QProgressBar,
-    QSystemTrayIcon, QMenu, QFileDialog, QDialog, QLineEdit, QSlider,
+    QSystemTrayIcon, QMenu, QFileDialog, QDialog, QLineEdit, QSlider, QScrollArea,
 )
 from desktop_bridge import DesktopBridge
 from workbench_ui import Workbench
 from quick_panel import QuickPanel, suggestion_text
 from quota_policy import recommendation
+from appearance import desktop_style, accent_color
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from release_check import ReleaseCheck
 from version import APP_VERSION, FIRMWARE_VERSION, version_tuple
@@ -85,9 +86,6 @@ def status_item_icon():
     return icon
 
 
-STYLE = (ASSETS/'dusk.qss').read_text(encoding='utf8').replace('@FONT@',UI_FONT).replace('@CHECK@',(ASSETS/'check.svg').as_posix())
-
-
 def label(text, name=None):
     result = QLabel(text)
     if name:
@@ -95,49 +93,24 @@ def label(text, name=None):
     return result
 
 
-class FramelessDialog(QDialog):
-    def __init__(self, parent):
-        flags=(Qt.WindowType.Dialog|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowCloseButtonHint
-               if sys.platform=='darwin' else Qt.WindowType.Tool|Qt.WindowType.FramelessWindowHint)
-        super().__init__(parent,flags)
-        if sys.platform!='darwin':self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.drag_offset=None
-
-    def mousePressEvent(self, event):
-        if event.button()==Qt.MouseButton.LeftButton and event.position().y()<64:
-            self.drag_offset=event.globalPosition().toPoint()-self.frameGeometry().topLeft()
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self.drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint()-self.drag_offset)
-            event.accept()
-        else:
-            super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self.drag_offset=None
-        super().mouseReleaseEvent(event)
-
-
 class Window(QWidget):
     def __init__(self, icon):
-        super().__init__()
+        # A native owner keeps this normal resizable window out of the Windows taskbar.
+        owner=QWidget() if sys.platform=='win32' else None
+        if owner:owner.winId()
+        flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowSystemMenuHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
+        super().__init__(owner,flags)
+        self.tray_owner=owner
+        if sys.platform=='win32':
+            font=QApplication.font()
+            font.setFamilies([font.family(),'Microsoft YaHei UI'])
+            QApplication.setFont(font)
         self.setObjectName('window')
         self.setWindowTitle('Codex Desk')
         self.setWindowIcon(icon)
-        if sys.platform=='darwin':
-            flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
-            if hasattr(Qt.WindowType,'ExpandedClientAreaHint'):
-                flags|=Qt.WindowType.ExpandedClientAreaHint|Qt.WindowType.NoTitleBarBackgroundHint
-            self.setWindowFlags(flags)
-        else:
-            self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if sys.platform=='darwin':self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(790,540)
-        self.resize(900,640)
+        self.resize(960,656)
         self.settings = QSettings('CodexDesk', 'Desktop')
         if sys.platform=='win32':
             self.startup = QSettings(r'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', QSettings.Format.NativeFormat)
@@ -162,8 +135,6 @@ class Window(QWidget):
         self.status_kind = 'muted'
         self.device_version = None
         self.release = None
-        self.dark=True
-        self.wave=QPixmap(str(ASSETS/'dusk-waves.jpg'))
         self.suggestion=None
         self.notice_action=self.open_release
         self.glass=None
@@ -222,12 +193,13 @@ class Window(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
-        QApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)
-        self.apply_theme()
         if sys.platform=='darwin':
             from mac_glass import GlassWindow
             self.glass=GlassWindow(self)
-            self.apply_theme()
+        hints=QApplication.styleHints()
+        hints.colorSchemeChanged.connect(self.apply_theme,Qt.ConnectionType.QueuedConnection)
+        if hasattr(hints,'accentColorChanged'):hints.accentColorChanged.connect(self.apply_theme)
+        self.apply_theme()
         self.bridge.start()
         self.update_check=ReleaseCheck(self)
         self.update_check.checking.connect(self.checking_updates)
@@ -236,70 +208,33 @@ class Window(QWidget):
         self.check_button.clicked.connect(self.update_check.check)
         self.update_check.start()
 
-    def paintEvent(self, event):
-        painter=QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        outline=QPainterPath()
-        radius=0 if self.isMaximized() or self.isFullScreen() else 16
-        outline.addRoundedRect(self.rect().adjusted(1,1,-1,-1),radius,radius)
-        painter.setClipPath(outline)
-        if self.glass and not self.glass.opaque:painter.setOpacity(.90+.04*self.glass.glint)
-        painter.drawPixmap(self.rect(),self.wave)
-        painter.setOpacity(1)
-        painter.setPen(QPen(QColor(216,188,240,66),1))
-        painter.drawPath(outline)
-
-    def mousePressEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton and event.position().y()<80:
-            self.windowHandle().startSystemMove()
-
-    def mouseDoubleClickEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton and event.position().y()<65:
-            self.toggle_zoom()
-        else:super().mouseDoubleClickEvent(event)
-
-    def toggle_zoom(self):
-        self.showNormal() if self.isMaximized() else self.showMaximized()
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if sys.platform=='win32' and event.type()==QEvent.Type.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0,self.hide)
 
     def build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 18)
-        layout.setSpacing(16)
-        heading = QHBoxLayout()
-        if sys.platform=='darwin':heading.addSpacing(68)
-        heading.addWidget(label('Codex Desk', 'brand'))
-        heading.addStretch()
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(0)
+        self.home=Workbench()
+        layout.addWidget(self.home,1)
         self.badge = label('准备连接', 'badge')
         self.badge.hide()
         self.accessory_dot=QLabel()
         self.accessory_dot.setFixedSize(8,8)
         self.accessory_dot.setAccessibleName('蓝牙小屏同步状态')
         self.accessory_dot.setToolTip('小屏 · 未连接')
-        heading.addWidget(self.accessory_dot,alignment=Qt.AlignmentFlag.AlignVCenter)
-        self.settings_button=QPushButton('⚙')
-        self.settings_button.setObjectName('settingsControl')
-        self.settings_button.setFixedSize(27,28)
-        self.settings_button.setToolTip('设置')
+        self.home.sidebar_footer.addWidget(self.accessory_dot)
+        self.settings_button=QPushButton('设置')
+        self.settings_button.setObjectName('quiet')
         self.settings_button.clicked.connect(self.open_settings)
-        heading.addWidget(self.settings_button,alignment=Qt.AlignmentFlag.AlignTop)
-        controls=[] if sys.platform=='darwin' else [('−',self.hide,'收起到托盘'),('□',self.toggle_zoom,'最大化或还原'),('×',self.hide,'收起到托盘')]
-        for symbol,action,tip in controls:
-            button=QPushButton(symbol)
-            button.setObjectName('windowControl')
-            button.setFixedSize(27,28)
-            button.setToolTip(tip)
-            button.clicked.connect(action)
-            heading.addWidget(button,alignment=Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(heading)
+        self.home.sidebar_footer.addWidget(self.settings_button)
         self.advice=QPushButton()
         self.advice.setObjectName('suggestion')
         self.advice.hide()
         self.advice.clicked.connect(self.follow_suggestion)
-        layout.addWidget(self.advice)
-
-        self.home=Workbench()
-        layout.addWidget(self.home,1)
+        self.home.notices.addWidget(self.advice)
         self.pair_card=QFrame()
         self.pair_card.setObjectName('pairing')
         pairing=QVBoxLayout(self.pair_card)
@@ -328,22 +263,25 @@ class Window(QWidget):
         self.status = label('', 'muted')
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status.hide()
-        layout.addWidget(self.status)
+        self.home.notices.addWidget(self.status)
 
-        self.preferences=FramelessDialog(self)
+        self.preferences=QDialog(self)
         self.preferences.setWindowTitle('设置')
-        self.preferences.setFixedWidth(390)
+        self.preferences.setMinimumWidth(375)
+        self.preferences.resize(424,414)
         outer=QVBoxLayout(self.preferences);outer.setContentsMargins(0,0,0,0)
         settings = QFrame()
         settings.setObjectName('settings')
-        outer.addWidget(settings)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(settings)
+        outer.addWidget(scroll)
         controls = QVBoxLayout(settings)
         controls.setContentsMargins(22,20,22,20)
-        controls.setSpacing(16)
-        heading=QHBoxLayout();heading.addWidget(label('设置','title'));heading.addStretch()
-        close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
-        close.clicked.connect(self.preferences.reject);heading.addWidget(close);controls.addLayout(heading)
-        close.setVisible(sys.platform!='darwin')
+        controls.setSpacing(12)
+        controls.addWidget(label('通用','brand'))
         self.startup_check=QCheckBox('登录时启动')
         self.startup_check.setChecked(LOGIN_AGENT.is_file() if sys.platform=='darwin' else self.startup.contains('CodexDesk'))
         controls.addWidget(self.startup_check)
@@ -351,15 +289,17 @@ class Window(QWidget):
         self.activate_check.setChecked(True)
         controls.addWidget(self.activate_check)
         self.sync_button.setText('刷新当前账号')
-        controls.addWidget(self.sync_button)
+        self.sync_button.setObjectName('secondary')
+        controls.addWidget(self.sync_button,alignment=Qt.AlignmentFlag.AlignLeft)
         self.sync_button.show()
-        accessory=QPushButton('附件  ·  蓝牙小屏')
+        accessory=QPushButton('蓝牙小屏  ›')
+        accessory.setObjectName('disclosure')
         accessory.setCheckable(True)
         controls.addWidget(accessory)
         attachment=QWidget();attachment.hide()
         controls.addWidget(attachment)
         accessory.toggled.connect(attachment.setVisible)
-        accessory.toggled.connect(lambda _:self.preferences.adjustSize())
+        accessory.toggled.connect(lambda on:accessory.setText('蓝牙小屏  ⌄' if on else '蓝牙小屏  ›'))
         general=controls
         controls=QVBoxLayout(attachment)
         controls.setContentsMargins(0,0,0,0)
@@ -401,6 +341,7 @@ class Window(QWidget):
         firmware_row.addWidget(self.firmware_label)
         firmware_row.addStretch()
         self.upgrade_button=QPushButton('升级')
+        self.upgrade_button.setProperty('hasMenu',True)
         self.upgrade_button.setEnabled(False)
         firmware_menu=QMenu(self)
         self.builtin_upgrade=firmware_menu.addAction('升级到内置版本 v'+FIRMWARE_VERSION,self.upgrade_builtin)
@@ -410,6 +351,7 @@ class Window(QWidget):
         controls.addLayout(firmware_row)
         controls=general
         divider=QFrame();divider.setObjectName('divider');divider.setFixedHeight(1);controls.addWidget(divider)
+        controls.addWidget(label('软件更新','brand'))
         updates_row=QHBoxLayout()
         updates_row.addWidget(label('应用 v'+APP_VERSION,'section'));updates_row.addStretch()
         self.check_button=QPushButton('检查更新');updates_row.addWidget(self.check_button)
@@ -419,6 +361,7 @@ class Window(QWidget):
         self.release_button=QPushButton('前往 GitHub 下载')
         self.release_button.clicked.connect(self.open_release)
         self.release_button.hide();controls.addWidget(self.release_button)
+        controls.addStretch()
         self.refresh_pairing_ui()
 
     def workspace_updated(self,data):
@@ -537,7 +480,6 @@ class Window(QWidget):
             {'error':{'code':-32601,'message':'未在此客户端处理该请求'}})
 
     def open_settings(self):
-        self.preferences.adjustSize()
         self.preferences.move(self.geometry().center()-self.preferences.rect().center())
         self.preferences.show()
         self.preferences.raise_()
@@ -573,26 +515,26 @@ class Window(QWidget):
         return self.screen_theme
 
     def apply_theme(self, *_):
-        style=STYLE
-        if self.glass and self.glass.opaque:
-            style+='QFrame#surface, QFrame#workspacePanel, QFrame#hero { background: #211a2b; }'
-        QApplication.instance().setStyleSheet(style)
+        self.dark=QApplication.styleHints().colorScheme()==Qt.ColorScheme.Dark
+        style=desktop_style(ASSETS,self.dark,accent_color(),bool(self.glass and not self.glass.opaque))
+        app=QApplication.instance()
+        if app.styleSheet()!=style:app.setStyleSheet(style)
+        if sys.platform=='win32':
+            from ctypes import byref, c_int, c_void_p, sizeof, windll
+            dark=c_int(self.dark)
+            windll.dwmapi.DwmSetWindowAttribute(c_void_p(int(self.winId())),20,byref(dark),sizeof(dark))
         self.refresh_state_colors()
         self.update()
         if hasattr(self.bridge,'loop'):
             self.bridge.set_profile(self.screen_profile())
 
     def edit_screen_style(self):
-        dialog=FramelessDialog(self.preferences)
+        dialog=QDialog(self.preferences)
         dialog.setWindowTitle('屏幕样式')
         dialog.setFixedWidth(360)
         outer=QVBoxLayout(dialog);outer.setContentsMargins(0,0,0,0)
         panel=QFrame();panel.setObjectName('settings');outer.addWidget(panel)
         layout=QVBoxLayout(panel);layout.setContentsMargins(22,20,22,20);layout.setSpacing(12)
-        heading=QHBoxLayout();heading.addWidget(label('屏幕样式','title'));heading.addStretch()
-        close=QPushButton('×');close.setObjectName('windowControl');close.setFixedSize(28,28)
-        close.clicked.connect(dialog.reject);heading.addWidget(close);layout.addLayout(heading)
-        close.setVisible(sys.platform!='darwin')
         layout.addWidget(label('用户名','section'))
         name=QLineEdit(self.username);name.setObjectName('screenUsername');name.setMaxLength(32)
         layout.addWidget(name)
@@ -748,7 +690,6 @@ class Window(QWidget):
             self.notice_action=self.open_release
             self.tray.showMessage('Codex Desk 有可用更新','\n'.join(lines)+'\n点击查看下载，安装由你手动进行。')
             self.settings.setValue('updates/notified',notice)
-        self.preferences.adjustSize()
 
     def update_check_failed(self, detail):
         self.check_button.setEnabled(True)
@@ -867,9 +808,6 @@ class Window(QWidget):
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setStyle('Fusion')
-    app.setStyleSheet(STYLE)
-    app.setFont(QFont(UI_FONT, 10))
     server_name = 'CodexDesk-2-' + getpass.getuser()
     existing = QLocalSocket()
     existing.connectToServer(server_name)

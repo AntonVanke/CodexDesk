@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['codex_status/**', '.github/workflows/mac-arm.yml', '.github/scripts/capture_macos.py']
+    paths: ['codex_status/**', '.github/workflows/mac-arm.yml', '.github/scripts/capture_desktop.py']
 permissions:
   contents: write
 concurrency:
@@ -26,7 +26,7 @@ jobs:
       - name: Capture desktop and account menu on macOS
         run: |
           defaults write com.apple.universalaccess reduceTransparency -bool false
-          python ../.github/scripts/capture_macos.py
+          python ../.github/scripts/capture_desktop.py
       - uses: actions/upload-artifact@v4
         with:
           name: mac-screenshots
@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes 'Windows 和 Mac 采用统一的烟紫玻璃工作台，Mac 使用原生窗口按钮。点击菜单栏或托盘图标可查看账号额度、重置时间和重置卡并切换账号。额度耗尽后推荐可用账号，全部耗尽后推荐有重置卡的账号。Codex 确认额度重置并允许使用后，应用可在独立临时对话发送一次激活消息。Mac 安装包为 ad hoc 签名，未经 Apple 公证。内置屏幕固件 v1.6.0。'
+            --notes '参照 macOS 27 Golden Gate 重构桌面界面。账号侧栏、额度概览、项目、交接、设置和快捷面板共用一套随系统切换的浅色与深色外观。Mac 使用原生玻璃侧栏和窗口按钮，Windows 使用系统标题栏并支持贴靠。安装包附带屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'

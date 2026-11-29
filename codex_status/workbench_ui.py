@@ -64,16 +64,27 @@ def card(box,role='surface'):
     frame=QFrame()
     frame.setObjectName(role)
     layout=QVBoxLayout(frame)
-    layout.setContentsMargins(16,12,16,14)
+    margins=(0,4,0,4) if role=='listRow' else (16,12,16,14)
+    layout.setContentsMargins(*margins)
     layout.setSpacing(7)
     box.addWidget(frame)
     return layout
 
 
-def row(box,title,value='',role='section'):
+def divider(box):
+    rule=QFrame()
+    rule.setObjectName('divider')
+    rule.setFixedHeight(1)
+    box.addWidget(rule)
+
+
+def row(box,title,value='',role='section',value_role='muted'):
     line=QHBoxLayout()
     line.addWidget(ElidedLabel(title,role),1)
-    if value:line.addWidget(plain(value,'muted'))
+    if value:
+        trailing=plain(value,value_role)
+        trailing.setWordWrap(False)
+        line.addWidget(trailing)
     box.addLayout(line)
 
 
@@ -104,15 +115,16 @@ class Workbench(QWidget):
         self.expanded=set()
         root=QHBoxLayout(self)
         root.setContentsMargins(0,0,0,0)
-        root.setSpacing(20)
+        root.setSpacing(0)
         sidebar=QFrame()
-        sidebar.setObjectName('surface')
-        sidebar.setFixedWidth(222)
+        sidebar.setObjectName('sidebar')
+        sidebar.setFixedWidth(226)
         left=QVBoxLayout(sidebar)
-        left.setContentsMargins(10,14,10,12)
-        left.setSpacing(8)
+        left.setContentsMargins(12,18,12,11)
+        left.setSpacing(10)
         head=QHBoxLayout()
-        head.addWidget(plain('账号','section'),1)
+        head.setContentsMargins(7,0,0,0)
+        head.addWidget(plain('账号','brand'),1)
         self.verify=QPushButton('验证账号')
         self.verify.setObjectName('quiet')
         self.verify.setToolTip('检查全部记录账号')
@@ -131,38 +143,54 @@ class Workbench(QWidget):
         self.record=QPushButton('＋  记录当前账号')
         self.record.clicked.connect(lambda:self.action.emit('record',None))
         left.addWidget(self.record)
+        self.sidebar_footer=QHBoxLayout()
+        self.sidebar_footer.setContentsMargins(7,5,0,0)
+        self.sidebar_footer.addStretch()
+        left.addLayout(self.sidebar_footer)
         root.addWidget(sidebar)
         workspace=QFrame()
         workspace.setObjectName('workspacePanel')
         right=QVBoxLayout(workspace)
-        right.setContentsMargins(16,14,12,12)
-        right.setSpacing(6)
+        right.setContentsMargins(26,19,22,12)
+        right.setSpacing(8)
         root.addWidget(workspace,1)
+        bar=QHBoxLayout()
+        self.switch=QPushButton('切换账号')
+        self.switch.setObjectName('primary')
+        self.switch.clicked.connect(lambda:self.switch_to(self.selected))
+        self.edit=QPushButton('管理')
+        self.edit.setProperty('hasMenu',True)
+        menu=QMenu(self.edit)
+        menu.aboutToShow.connect(lambda:self.fill_account_menu(menu,self.selected))
+        self.edit.setMenu(menu)
         self.name=ElidedLabel('账号工作台','title')
-        right.addWidget(self.name)
+        title_row=QHBoxLayout()
+        title_row.addWidget(self.name,1)
+        title_row.addWidget(self.switch)
+        title_row.addWidget(self.edit)
+        right.addLayout(title_row)
         self.identity=ElidedLabel('','muted')
         right.addWidget(self.identity)
-        bar=QHBoxLayout()
-        bar.setSpacing(4)
+        right.addSpacing(6)
+        segments=QFrame()
+        segments.setObjectName('segments')
+        group=QHBoxLayout(segments)
+        group.setContentsMargins(3,3,3,3)
+        group.setSpacing(2)
         self.tabs=[]
         for i,title in enumerate(('概览','项目','交接')):
             button=QPushButton(title)
             button.setObjectName('tab')
             button.setCheckable(True)
             button.clicked.connect(lambda _,i=i:self.tab(i))
-            bar.addWidget(button)
+            group.addWidget(button)
             self.tabs.append(button)
+        bar.addWidget(segments)
         bar.addStretch()
-        self.switch=QPushButton('切换账号')
-        self.switch.setObjectName('primary')
-        self.switch.clicked.connect(lambda:self.switch_to(self.selected))
-        bar.addWidget(self.switch)
-        self.edit=QPushButton('管理')
-        menu=QMenu(self.edit)
-        menu.aboutToShow.connect(lambda:self.fill_account_menu(menu,self.selected))
-        self.edit.setMenu(menu)
-        bar.addWidget(self.edit)
         right.addLayout(bar)
+        self.notices=QVBoxLayout()
+        self.notices.setContentsMargins(0,0,0,0)
+        right.addLayout(self.notices)
         self.scroll=QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -196,8 +224,16 @@ class Workbench(QWidget):
             for key,name,plan,remaining,recorded,current,space,valid in signature:
                 tile=QWidget()
                 tile.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                body=QVBoxLayout(tile)
-                body.setContentsMargins(10,7,8,8)
+                entry=QHBoxLayout(tile)
+                entry.setContentsMargins(8,9,8,9)
+                entry.setSpacing(8)
+                avatar=plain((name[:1] or '·').upper(),'avatar')
+                avatar.setAccessibleName(name)
+                avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                avatar.setFixedSize(30,30)
+                entry.addWidget(avatar,0,Qt.AlignmentFlag.AlignTop)
+                body=QVBoxLayout()
+                entry.addLayout(body,1)
                 body.setSpacing(4)
                 body.addWidget(ElidedLabel(name,'section'))
                 badges=QHBoxLayout()
@@ -292,7 +328,7 @@ class Workbench(QWidget):
         panel=QWidget()
         panel.setObjectName('scrollContent')
         box=QVBoxLayout(panel)
-        box.setContentsMargins(0,7,4,4)
+        box.setContentsMargins(0,3,4,6)
         box.setSpacing(9)
         if not a:
             box.addWidget(plain('登录 Codex 后即可记录账号。','muted'))
@@ -318,14 +354,18 @@ class Workbench(QWidget):
         QTimer.singleShot(0,panel,lambda:self.scroll.verticalScrollBar().setValue(value))
 
     def overview(self,box,a,current):
+        row(box,'用量','更新 '+stamp(a.get('updated')))
         hero=card(box,'hero')
-        row(hero,(a.get('plan') or '账号额度').upper(),'更新 '+stamp(a.get('updated')))
+        plan=(a.get('plan') or '').upper()
         for w in a.get('windows',[]):
             minutes=w['minutes']
             period={300:'5 小时',10080:'7 天'}.get(minutes,f'{minutes} 分钟' if minutes else w['slot'])
             line=QHBoxLayout()
-            line.addWidget(plain(f"{w['bucket']}  ·  {period}",'muted'),1)
             line.addWidget(plain(f"{w['remaining']}%",'metric'))
+            line.addWidget(plain('剩余','muted'),1,Qt.AlignmentFlag.AlignVCenter)
+            scope=plain('  ·  '.join(part for part in (plan,w['bucket'],period) if part),'muted')
+            scope.setWordWrap(False)
+            line.addWidget(scope)
             hero.addLayout(line)
             progress=QProgressBar()
             progress.setRange(0,100)
@@ -335,6 +375,10 @@ class Workbench(QWidget):
             progress.setStyleSheet('QProgressBar::chunk {background:'+remaining_color(w['remaining'])+';border-radius:2px}')
             hero.addWidget(progress)
             hero.addWidget(plain(stamp(w['reset'])+' 重置','muted'))
+        if not a.get('windows'):
+            hero.addWidget(plain('等待读取用量'+('  ·  '+plan if plan else ''),'muted'))
+        box.addSpacing(4)
+        row(box,'订阅与重置')
         details=card(box)
         value,source=subscription(a)
         line=QHBoxLayout()
@@ -350,6 +394,7 @@ class Workbench(QWidget):
             billing.clicked.connect(lambda:QDesktopServices.openUrl(QUrl(BILLING)))
             line.addWidget(billing)
         details.addLayout(line)
+        divider(details)
         n=a.get('available')
         row(details,'重置卡',f'{n} 张可用' if n is not None else '待读取')
         states={'available':'可用','consumed':'已使用','used':'已使用','expired':'已过期','redeemed':'已兑换'}
@@ -365,9 +410,12 @@ class Workbench(QWidget):
                     'failed':'激活失败','uncertain':'发送结果待核对','skipped':'已跳过'}
             row(details,'重置激活 · '+states[event['status']],stamp(event['at']))
         if current:
+            box.addSpacing(4)
+            row(box,'当前对话',str(len(self.tasks)))
             threads=card(box)
-            row(threads,'当前对话',str(len(self.tasks)))
-            for t in self.tasks:row(threads,t['title'],t['activity'],'normal')
+            for t in self.tasks:
+                tint='waiting' if t.get('questions') else 'running' if t.get('active') else 'unread' if t.get('unread') else 'muted'
+                row(threads,t['title'],t['activity'],'normal',tint)
             if not self.tasks:threads.addWidget(plain('暂无进行中或未读对话','muted'))
 
     def projects(self,box,a,current):
@@ -380,8 +428,10 @@ class Workbench(QWidget):
             button.clicked.connect(lambda:self.action.emit('projects',None))
             header.addWidget(button)
         box.addLayout(header)
-        for p in projects:
-            item=card(box)
+        listing=card(box) if projects else None
+        for index,p in enumerate(projects):
+            if index:divider(listing)
+            item=card(listing,'listRow')
             row(item,p['name'],f"{len(p.get('threads',[]))} 个对话")
             for root in p['roots']:item.addWidget(ElidedLabel(root['path'],'muted'))
             frame=item.parentWidget()
@@ -413,12 +463,16 @@ class Workbench(QWidget):
         menu.popup(frame.mapToGlobal(pos))
 
     def handovers(self,box,current):
+        row(box,'对话交接')
+        listing=None
         count=0
         for job in reversed(self.data.get('jobs',[])):
             if self.selected not in (job['source'],job['target']):continue
             for item in job['items']:
                 count+=1
-                detail=card(box)
+                if listing is None:listing=card(box)
+                else:divider(listing)
+                detail=card(listing,'listRow')
                 states={'saved':'已保存','held':'待切回','prepared':'待接续','starting':'正在创建','submitting':'正在接续','waiting':'等待处理','review':'需要核实','resumed':'已接续'}
                 row(detail,item['title'],states.get(item['status'],item['status']))
                 if item.get('reason'):detail.addWidget(plain(item.get('question') or item['reason']))

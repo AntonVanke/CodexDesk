@@ -24,7 +24,8 @@ class QuickPanel(QFrame):
         super().__init__(parent,Qt.WindowType.Popup|Qt.WindowType.FramelessWindowHint)
         self.setObjectName('quickPanel')
         body=QVBoxLayout(self)
-        body.setContentsMargins(14,12,14,12)
+        body.setContentsMargins(16,14,16,12)
+        body.setSpacing(10)
         head=QHBoxLayout()
         self.title=QLabel('账号面板')
         self.title.setObjectName('brand')
@@ -43,14 +44,17 @@ class QuickPanel(QFrame):
         self.table=QTableWidget(0,5)
         self.table.setHorizontalHeaderLabels(['账号 / 工作区','剩余额度','重置时间','重置卡',''])
         self.table.verticalHeader().hide()
+        self.table.setFrameShape(QFrame.Shape.NoFrame)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         header=self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+        header.setHighlightSections(False)
         header.setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
         for i,width in enumerate((85,105,70,88),1):self.table.setColumnWidth(i,width)
-        self.table.verticalHeader().setDefaultSectionSize(45)
+        self.table.verticalHeader().setDefaultSectionSize(50)
         body.addWidget(self.table,1)
         foot=QHBoxLayout()
         self.count=QLabel()
@@ -87,6 +91,7 @@ class QuickPanel(QFrame):
             for j,value in enumerate(values):
                 cell=QTableWidgetItem(value)
                 cell.setToolTip(name+' · '+space+'\n最近读取 '+stamp(updated))
+                if j==0:cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
                 if j==1 and left is not None:cell.setText('')
                 self.table.setItem(i,j,cell)
             if left is not None:
@@ -106,16 +111,24 @@ class QuickPanel(QFrame):
             else:self.table.removeCellWidget(i,1)
             text=('继续切换' if key==data.get('pending') else '当前' if key==active else
                   '需登录' if signed is False else '切换')
-            button=QPushButton(text)
-            button.setEnabled(can_switch)
-            button.clicked.connect(lambda checked=False,k=key:self.switch.emit(k))
-            self.table.setCellWidget(i,4,button)
+            container=QWidget()
+            actions=QHBoxLayout(container)
+            actions.setContentsMargins(2,0,4,0)
+            if can_switch or key==data.get('pending'):
+                action=QPushButton(text)
+                action.setEnabled(can_switch)
+                action.clicked.connect(lambda checked=False,k=key:self.switch.emit(k))
+            else:
+                action=QLabel(text)
+                action.setObjectName('currentPill' if key==active else 'muted')
+            actions.addWidget(action,0,Qt.AlignmentFlag.AlignCenter)
+            self.table.setCellWidget(i,4,container)
 
     def present(self,anchor):
         point=anchor.center() if anchor.isValid() else QCursor.pos()
         screen=QApplication.screenAt(point) or QApplication.primaryScreen()
         area=screen.availableGeometry()
-        self.resize(min(675,area.width()-12),min(area.height()-12,147+min(7,max(2,self.table.rowCount()))*45+
+        self.resize(min(675,area.width()-12),min(area.height()-12,147+min(7,max(2,self.table.rowCount()))*50+
                                              (37 if not self.hint.isHidden() else 0)))
         x=max(area.left()+4,min(point.x()-self.width()//2,area.right()-self.width()-4))
         y=anchor.bottom()+3 if anchor.isValid() else point.y()
