@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes '侧栏和工具栏各自悬浮在背景上，账户数据区使用独立实色底板。Mac 采用两块原生玻璃材质，Windows 在窗口内绘制雾面、折射边缘和投影。安装包附带屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '主窗口采用无边框外观，系统窗口按钮直接位于玻璃背景上，Mac 在左上角，Windows 在右上角。设置、账号编辑、屏幕样式与对话接续窗口也采用内嵌标题。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'

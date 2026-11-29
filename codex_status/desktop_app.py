@@ -21,6 +21,7 @@ from workbench_ui import Workbench
 from quick_panel import QuickPanel, suggestion_text
 from quota_policy import recommendation
 from appearance import desktop_style, accent_color
+from window_chrome import DeskDialog, WindowChrome
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from release_check import ReleaseCheck
 from version import APP_VERSION, FIRMWARE_VERSION, version_tuple
@@ -101,6 +102,7 @@ class Window(QWidget):
         flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowSystemMenuHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
         super().__init__(owner,flags)
         self.tray_owner=owner
+        self.chrome=WindowChrome(self)
         if sys.platform=='win32':
             font=QApplication.font()
             font.setFamilies([font.family(),'Microsoft YaHei UI'])
@@ -218,6 +220,8 @@ class Window(QWidget):
         layout.setContentsMargins(0,0,0,0)
         layout.setSpacing(0)
         self.home=Workbench()
+        self.home.name.installEventFilter(self.chrome)
+        self.home.identity.installEventFilter(self.chrome)
         layout.addWidget(self.home,1)
         self.badge = label('准备连接', 'badge')
         self.badge.hide()
@@ -265,11 +269,10 @@ class Window(QWidget):
         self.status.hide()
         self.home.notices.addWidget(self.status)
 
-        self.preferences=QDialog(self)
-        self.preferences.setWindowTitle('设置')
+        self.preferences=DeskDialog(self,'设置')
         self.preferences.setMinimumWidth(375)
         self.preferences.resize(424,414)
-        outer=QVBoxLayout(self.preferences);outer.setContentsMargins(0,0,0,0)
+        outer=QVBoxLayout(self.preferences.body);outer.setContentsMargins(0,0,0,0)
         settings = QFrame()
         settings.setObjectName('settings')
         scroll=QScrollArea()
@@ -535,10 +538,9 @@ class Window(QWidget):
             self.bridge.set_profile(self.screen_profile())
 
     def edit_screen_style(self):
-        dialog=QDialog(self.preferences)
-        dialog.setWindowTitle('屏幕样式')
+        dialog=DeskDialog(self.preferences,'屏幕样式')
         dialog.setFixedWidth(360)
-        outer=QVBoxLayout(dialog);outer.setContentsMargins(0,0,0,0)
+        outer=QVBoxLayout(dialog.body);outer.setContentsMargins(0,0,0,0)
         panel=QFrame();panel.setObjectName('settings');outer.addWidget(panel)
         layout=QVBoxLayout(panel);layout.setContentsMargins(22,20,22,20);layout.setSpacing(12)
         layout.addWidget(label('用户名','section'))

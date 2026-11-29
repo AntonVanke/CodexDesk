@@ -74,6 +74,13 @@ window.raise_()
 window.activateWindow()
 QTest.qWait(650)
 if window.glass:
+    import objc
+    from ctypes import c_void_p
+    from AppKit import NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton, NSWindowTitleHidden
+    native=objc.objc_object(c_void_p=c_void_p(int(window.winId()))).window()
+    assert native.titleVisibility()==NSWindowTitleHidden and native.titlebarAppearsTransparent()
+    assert all(not native.standardWindowButton_(kind).isHidden() for kind in
+               (NSWindowCloseButton,NSWindowMiniaturizeButton,NSWindowZoomButton))
     for surface,layer in window.glass.layers:
         print(surface.objectName(),layer.className(),layer.frame(),flush=True)
         assert layer.window() and abs(layer.frame().size.width-surface.width())<1
@@ -100,3 +107,10 @@ window.show_quick_panel()
 QTest.qWait(300)
 capture(window.quick,out/f'CodexDesk-{platform}-accounts.png')
 window.quick.hide()
+if sys.platform=='darwin':
+    native.performClose_(None)
+    QTest.qWait(150)
+    assert not window.isVisible()
+    window.restore()
+    QTest.qWait(150)
+    assert window.isVisible() and window.tray.isVisible()

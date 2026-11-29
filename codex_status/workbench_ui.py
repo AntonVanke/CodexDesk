@@ -1,12 +1,14 @@
 from datetime import date, datetime
 from pathlib import Path
+import sys
 from glass_material import GlassBackdrop, GlassSurface
+from window_chrome import DeskDialog
 from PySide6.QtCore import Qt, Signal, QSize, QTimer
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
-    QFrame, QScrollArea, QProgressBar, QDialog, QDialogButtonBox, QLineEdit, QSizePolicy,
+    QFrame, QScrollArea, QProgressBar, QDialogButtonBox, QLineEdit, QSizePolicy,
     QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView,
 )
 
@@ -115,13 +117,14 @@ class Workbench(GlassBackdrop):
         self.positions={}
         self.expanded=set()
         root=QHBoxLayout(self)
-        root.setContentsMargins(12,12,12,12)
+        mac=sys.platform=='darwin'
+        root.setContentsMargins(4 if mac else 12,3 if mac else 12,12,12)
         root.setSpacing(14)
         sidebar=GlassSurface(self,21)
         sidebar.setObjectName('sidebar')
         sidebar.setFixedWidth(226)
         left=QVBoxLayout(sidebar)
-        left.setContentsMargins(12,18,12,11)
+        left.setContentsMargins(12,36 if mac else 24,12,11)
         left.setSpacing(10)
         head=QHBoxLayout()
         head.setContentsMargins(7,0,0,0)
@@ -152,7 +155,7 @@ class Workbench(GlassBackdrop):
         workspace=QFrame()
         workspace.setObjectName('workspacePanel')
         right=QVBoxLayout(workspace)
-        right.setContentsMargins(0,3,0,0)
+        right.setContentsMargins(0,12 if mac else 3,0,0)
         right.setSpacing(7)
         root.addWidget(workspace,1)
         bar=QHBoxLayout()
@@ -168,7 +171,7 @@ class Workbench(GlassBackdrop):
         self.name=ElidedLabel('账号工作台','title')
         title_row=QHBoxLayout()
         title_row.addWidget(self.name,1)
-        title_row.setContentsMargins(12,0,8,0)
+        title_row.setContentsMargins(12,0,8 if mac else 152,0)
         right.addLayout(title_row)
         self.identity=ElidedLabel('','muted')
         self.identity.setContentsMargins(12,0,0,0)
@@ -504,7 +507,7 @@ class Workbench(GlassBackdrop):
 
 
     def answer(self,item):
-        dlg=QDialog(self);dlg.setWindowTitle('接续对话');layout=QVBoxLayout(dlg)
+        dlg=DeskDialog(self,'接续对话');layout=QVBoxLayout(dlg.body)
         text=QPlainTextEdit(item.get('summary',''));text.setReadOnly(True);layout.addWidget(text)
         reply=QPlainTextEdit();reply.setPlaceholderText('输入答复或核实结果');layout.addWidget(reply)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
@@ -514,7 +517,7 @@ class Workbench(GlassBackdrop):
     def edit_account(self,key):
         a=self.data['accounts'].get(key)
         if not a or not a.get('recorded'):return
-        dlg=QDialog(self);dlg.setWindowTitle('账号设置');form=QFormLayout(dlg)
+        dlg=DeskDialog(self,'账号设置');form=QFormLayout(dlg.body)
         group=QLineEdit(a.get('group',''));group.setPlaceholderText('同组账号可共享项目和交接摘要')
         expiry=QLineEdit(a.get('expiry',''));expiry.setPlaceholderText('YYYY-MM-DD')
         form.addRow('共享组',group);form.addRow('订阅到期（手动）',expiry)
