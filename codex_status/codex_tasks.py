@@ -118,8 +118,8 @@ class Rollout:
 
 
 class CodexTasks:
-    def __init__(self):
-        self.home = CODEX_HOME
+    def __init__(self,home=None):
+        self.home = home or CODEX_HOME
         self.rollouts = {}
         self.epoch = None
         self.server_check=0
@@ -134,7 +134,7 @@ class CodexTasks:
                         self.speed_tiers[(model['slug'],tier['id'])] = float(speed[1])
 
     def snapshot(self, account=None):
-        account = account or read_account()
+        account = account or read_account(self.home)
         empty = {'tasks': [], 'running': 0, 'waiting': 0, 'unread': 0}
         if not account or not (self.home/'thread_history_1.sqlite').exists():
             return empty

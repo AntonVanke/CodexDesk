@@ -34,6 +34,17 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         rows['b']['windows'][0]['reset']=990
         self.assertEqual(recommendation(data,1001)[0],'check')
 
+    def test_recorded_quota_is_considered_even_after_logout(self):
+        rows={'a':account(0,9000),'b':dict(account(84,8000),signed=False)}
+        data=dict(active='a',accounts=rows)
+        self.assertEqual(recommendation(data,1001)[:2],('login','b'))
+        rows['b'].update(signed=True,allowed=None)
+        self.assertEqual(recommendation(data,1001)[:2],('switch','b'))
+        rows['b']['allowed']=False
+        self.assertEqual(recommendation(data,1001)[0],'check')
+        rows['b']['updated']=-90000
+        self.assertEqual(recommendation(data,1001)[0],'check')
+
     async def test_one_message_across_polls_and_restart(self):
         calls=[]
         class Server:

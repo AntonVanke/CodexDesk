@@ -10,7 +10,7 @@ def suggestion_text(suggestion,accounts):
     if not suggestion:return ''
     kind,key,reason=suggestion
     if key is None:return '当前额度已尽 · '+reason
-    action={'switch':'推荐切换','reset':'推荐重置','wait':'最早恢复'}[kind]
+    action={'switch':'推荐切换','login':'登录后使用','reset':'推荐重置','wait':'最早恢复'}[kind]
     return f"{action} · {accounts[key]['name']}   {reason}"
 
 
@@ -110,7 +110,7 @@ class QuickPanel(QFrame):
                 self.table.setCellWidget(i,1,meter)
             else:self.table.removeCellWidget(i,1)
             text=('继续切换' if key==data.get('pending') else '当前' if key==active else
-                  '需登录' if signed is False else '切换')
+                  '登录' if signed is False else '切换')
             container=QWidget()
             actions=QHBoxLayout(container)
             actions.setContentsMargins(2,0,4,0)

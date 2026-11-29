@@ -6,6 +6,7 @@ import subprocess
 import sys
 import plistlib
 import webbrowser
+import time
 from version import APP_VERSION
 import xml.etree.ElementTree as ET
 from functools import cache
@@ -34,11 +35,19 @@ def desktop_paths():
     return root/'app/resources/codex.exe', root/app.get('Executable'), package['PackageFamilyName']+'!App'
 
 
-async def close_desktop():
+def belongs_to_pool(pid,home):
+    expected=home.parent/'desktop' if home else os.environ.get('CODEX_ELECTRON_USER_DATA_PATH')
+    actual=psutil.Process(pid).environ().get('CODEX_ELECTRON_USER_DATA_PATH')
+    return Path(actual)==Path(expected) if actual and expected else not actual and not expected
+
+
+async def close_desktop(home=None):
     _, executable, appid = await asyncio.to_thread(desktop_paths)
     if sys.platform=='darwin':
         from AppKit import NSRunningApplication
         apps=NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid)
+        if len(apps)>1:
+            apps=[app for app in apps if belongs_to_pool(app.processIdentifier(),home)]
         for app in apps:
             if not app.terminate():
                 raise RuntimeError('Codex 未接受退出请求')
@@ -49,6 +58,7 @@ async def close_desktop():
     targets = [p.pid for p in psutil.process_iter(['exe', 'cmdline'])
                if p.info['exe'] and Path(p.info['exe']) == executable and
                not any(a.startswith('--type=') for a in (p.info['cmdline'] or []))]
+    if len(targets)>1:targets=[pid for pid in targets if belongs_to_pool(pid,home)]
     for pid in targets:
         await asyncio.to_thread(close_process, pid)
 
@@ -56,6 +66,43 @@ async def close_desktop():
 def close_process(pid):
     import ctypes
     from ctypes import wintypes
+    process=psutil.Process(pid)
+    user=ctypes.WinDLL('user32')
+    windows=[]
+    @ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    def collect(hwnd,_):
+        owner=wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd,ctypes.byref(owner))
+        if owner.value==pid:
+            name=ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd,name,len(name))
+            if name.value=='Chrome_WidgetWin_1':windows.append(hwnd)
+        return True
+    user.EnumWindows(collect,0)
+    if windows:
+        hwnd=next((h for h in windows if user.IsWindowVisible(h)),windows[0])
+        if not user.IsWindowVisible(hwnd) or user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
+        user.SetForegroundWindow(hwnd)
+        # Electron's Windows application menu binds Quit to Ctrl+Q; closing a window can leave its tray host running.
+        foreground=wintypes.DWORD()
+        for _ in range(6):
+            user.GetWindowThreadProcessId(user.GetForegroundWindow(),ctypes.byref(foreground))
+            if foreground.value==pid:break
+            time.sleep(.04)
+        if foreground.value==pid and not any(user.GetAsyncKeyState(k)&0x8000 for k in (16,17,18,91,92)):
+            class Key(ctypes.Structure):
+                _fields_=[('vk',wintypes.WORD),('scan',wintypes.WORD),('flags',wintypes.DWORD),
+                          ('time',wintypes.DWORD),('extra',wintypes.WPARAM)]
+            class Payload(ctypes.Union):
+                _fields_=[('key',Key),('mouse',ctypes.c_byte*(32 if ctypes.sizeof(ctypes.c_void_p)==8 else 24))]
+            class Input(ctypes.Structure):
+                _fields_=[('kind',wintypes.DWORD),('data',Payload)]
+            keys=(Input*4)(*(Input(1,Payload(key=Key(k,0,flags,0,0))) for k,flags in ((17,0),(81,0),(81,2),(17,2))))
+            if user.SendInput(4,keys,ctypes.sizeof(Input))==4:
+                try:
+                    process.wait(timeout=8)
+                    return
+                except psutil.TimeoutExpired:pass
     kernel=ctypes.WinDLL('kernel32',use_last_error=True)
     manager=ctypes.WinDLL('rstrtmgr')
     class Instance(ctypes.Structure):
@@ -87,9 +134,32 @@ def close_process(pid):
 
 
 
-async def open_desktop():
+def pool_environment(home):
+    return dict(os.environ,CODEX_HOME=str(home),CODEX_SQLITE_HOME=str(home),
+                CODEX_ELECTRON_USER_DATA_PATH=str(home.parent/'desktop'))
+
+
+async def open_desktop(home=None,url=None):
     _, bundle, appid = await asyncio.to_thread(desktop_paths)
-    if sys.platform=='darwin':
+    if home is not None:
+        env=pool_environment(home)
+        desktop=Path(env['CODEX_ELECTRON_USER_DATA_PATH'])
+        desktop.mkdir(mode=0o700,exist_ok=True)
+        profile_arg='--user-data-dir='+str(desktop)
+        if sys.platform=='darwin':
+            command=['/usr/bin/open','-n','-a',str(bundle)]
+            for key in ('CODEX_HOME','CODEX_SQLITE_HOME','CODEX_ELECTRON_USER_DATA_PATH'):
+                command+=['--env',key+'='+env[key]]
+            if url:command.append(url)
+            command+=['--args',profile_arg]
+            await asyncio.to_thread(subprocess.run,command,check=True)
+        else:
+            process=subprocess.Popen([str(bundle),profile_arg]+([url] if url else []),env=env,cwd=bundle.parent)
+            await asyncio.sleep(.4)
+            if process.poll() not in (None,0):raise RuntimeError(f'Codex 启动失败（{process.returncode}）')
+    elif url:
+        open_url(url)
+    elif sys.platform=='darwin':
         await asyncio.to_thread(subprocess.run,['/usr/bin/open','-a',str(bundle)],check=True)
     else:
         os.startfile('shell:AppsFolder\\'+appid)
@@ -107,7 +177,8 @@ class RPCError(RuntimeError):
 
 
 class RPC:
-    def __init__(self, on_request=None):
+    def __init__(self, on_request=None,home=None):
+        self.home=home
         self.on_request = on_request
         self.seq = 0
         self.pending = {}
@@ -121,6 +192,7 @@ class RPC:
     async def __aenter__(self):
         exe, _, _ = await asyncio.to_thread(desktop_paths)
         self.proc = await asyncio.create_subprocess_exec(str(exe), 'app-server', '--stdio',
+            env=pool_environment(self.home) if self.home else None,
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=64*1024*1024)
         self.reader = asyncio.create_task(self.read())
@@ -194,14 +266,14 @@ class RPC:
 
     async def login(self, result):
         from urllib.parse import urlsplit
-        url=result['auth_url']
+        url=result['authUrl']
         if urlsplit(url).scheme!='https':
             raise ValueError('登录地址必须使用 HTTPS')
         webbrowser.open(url)
         async with asyncio.timeout(300):
-            while result['login_id'] not in self.logins:
+            while result['loginId'] not in self.logins:
                 await asyncio.sleep(.25)
-        reply=self.logins.pop(result['login_id'])
+        reply=self.logins.pop(result['loginId'])
         if not reply['success']:
             raise RuntimeError(reply.get('error') or '登录未完成')
 

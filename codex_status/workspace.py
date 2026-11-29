@@ -56,7 +56,7 @@ async def quota_details(rpc, profile):
     cards=result.get('rateLimitResetCredits') or {}
     details=dict(plan=(who.get('account') or {}).get('planType'),windows=windows,allowed=result.get('ordinaryUsageAllowed'),
                  available=cards.get('availableCount'),credits=cards.get('credits') or [],updated=time.time())
-    local=await asyncio.to_thread(read_account)
+    local=await asyncio.to_thread(read_account,getattr(rpc,'home',None))
     if local and (local['id'],local['user_id'])==(profile['workspace'],profile['user']):
         details.update(subscriptionUntil=local.get('subscriptionUntil'),subscriptionChecked=local.get('subscriptionChecked'))
     return details
@@ -67,6 +67,8 @@ class Workspace:
         self.root=Path(root)
         self.path=self.root/'workspace.json'
         self.state=json.loads(self.path.read_bytes()) if self.path.exists() else {'accounts':{},'jobs':[]}
+        self.pools=self.state.setdefault('pools',{'default':{'name':'默认账号池','members':[]}})
+        self.pool=self.state.get('activePool','default')
         self.removed=self.state.setdefault('removedAccounts',{})
         self.active=None
         self.sessions={}
@@ -94,20 +96,49 @@ class Workspace:
             os.fsync(f.fileno())
         os.replace(tmp,self.path)
 
+    def pool_home(self,pool=None):
+        key=self.pool if pool is None else pool
+        return None if key=='default' else self.root/'pools'/str(uuid.UUID(key))/'home'
+
+    def rpc(self,*args,pool=None):
+        home=self.pool_home(pool)
+        return RPC(*args,home=home) if home else RPC(*args)
+
+    def create_pool(self,name,expected=None):
+        name=name.strip()
+        if not name or any(p['name']==name for p in self.pools.values()):raise ValueError('请输入未使用的账号池名称')
+        key=str(uuid.uuid4())
+        home=self.pool_home(key)
+        home.mkdir(mode=0o700,parents=True)
+        (home/'config.toml').write_text('cli_auth_credentials_store = "file"\n',encoding='utf8')
+        self.pools[key]={'name':name,'members':[],'firstLogin':True}
+        if expected:self.pools[key]['expected']=expected
+        self.save()
+        self.emit()
+        return key
+
+    def other_pool(self,key):
+        return next((pid for pid,p in self.pools.items() if pid!=self.pool and key in p['members']),None)
+
     def view(self):
         accounts=copy.deepcopy(self.state['accounts'])
         if self.active and self.live:
             accounts.setdefault(self.active,{}).update(self.live)
         for key,row in accounts.items():
             row['recorded']=key in self.state['accounts']
-            row['signed']=key in self.sessions if self.checked else None
+            elsewhere=self.other_pool(key)
+            row['pool']=self.pool if key in self.sessions else elsewhere
+            row['signed']=True if elsewhere else key in self.sessions if self.checked else None
+            if row['signed'] is False and row.get('validation'):
+                row['validation']=dict(row['validation'],state='login')
         jobs=[{k:v for k,v in job.items() if k!='items'} | {'items':[
             {k:v for k,v in item.items() if k in ('title','status','original','target','recipient','wait','reason','question','summary','messageId')}
             for item in job['items']]} for job in self.state['jobs'] if job['source']==self.active or (job['target']==self.active and accounts.get(self.active,{}).get('group') and accounts[self.active]['group']==accounts.get(job['source'],{}).get('group'))]
         for key,row in accounts.items():
             event=self.state.get('quotaCycles',{}).get(key,{}).get('event')
             if event:row['resetActivation']={'status':event['status'],'at':event['at']}
-        return {'active':self.active,'accounts':accounts,'jobs':jobs,'autoActivate':self.state.get('autoActivate',True),
+        return {'active':self.active,'accounts':accounts,'jobs':jobs,'activePool':self.pool,
+                'pools':{k:p['name'] for k,p in self.pools.items()},'autoActivate':self.state.get('autoActivate',True),
                 'pending':next((j['target'] for j in self.state['jobs'] if not j.get('finished')),None)}
 
     def update_window(self,key,detail):
@@ -133,6 +164,15 @@ class Workspace:
             raise RuntimeError('当前账号已变化，请重新选择')
         changed=active!=self.active
         self.sessions=sessions
+        pool=self.pools[self.pool]
+        members=sorted(sessions)
+        if pool['members']!=members:
+            pool['members']=members
+            self.save()
+        if active and pool.get('firstLogin') and (not pool.get('expected') or pool['expected']==active):
+            pool.pop('firstLogin')
+            pool.pop('expected',None)
+            record=True
         self.checked=True
         self.active=active
         self.live=(dict(sessions[active]) if changed or not self.live else self.live|sessions[active]) if active else None
@@ -192,7 +232,7 @@ class Workspace:
 
     async def activate_reset(self,key,event):
         try:
-            async with RPC() as rpc:
+            async with self.rpc() as rpc:
                 async with self.lock:
                     if (self.active!=key or event['status']!='pending' or not self.state.get('autoActivate',True)
                             or (await identities(rpc))[0]!=key):return
@@ -294,26 +334,38 @@ class Workspace:
 
     async def verify(self,rpc):
         accounts=self.state['accounts']
-        active,sessions=membership(await rpc.call('accountSession/list',{'refreshWorkspaceMetadata':True}))
-        self.sessions=sessions
-        self.checked=True
         checked=time.time()
-        for key,row in accounts.items():
-            state='present' if key in sessions else 'login'
-            if key==active:
+        results={}
+        async def inspect(client,pid):
+            active,sessions=membership(await client.call('accountSession/list',{'refreshWorkspaceMetadata':True}))
+            self.pools[pid]['members']=sorted(sessions)
+            if pid==self.pool:
+                self.sessions=sessions
+                self.checked=True
+            for key in accounts.keys() & sessions.keys():results.setdefault(key,'present')
+            if active in accounts:
                 try:
-                    quota=await quota_details(rpc,sessions[key])
-                    if (await identities(rpc))[0]!=key:
+                    quota=await quota_details(client,sessions[active])
+                    if (await identities(client))[0]!=active:
                         raise RuntimeError('账号已变化')
                 except (RPCError,ConnectionError,TimeoutError,RuntimeError) as error:
-                    state='login' if any(v in str(error).lower() for v in ('401','unauthorized','invalid_grant','token_revoked')) else 'unknown'
+                    if results.get(active)!='online':
+                        results[active]='login' if any(v in str(error).lower() for v in ('401','unauthorized','invalid_grant','token_revoked')) else 'unknown'
                 else:
-                    state='online'
-                    row.update(quota)
-                    if self.active==key and self.live:
+                    results[active]='online'
+                    accounts[active].update(quota)
+                    if pid==self.pool and self.active==active and self.live:
                         self.live.update(quota)
-                        self.observe_reset(key,quota)
-            row['validation']={'state':state,'at':checked}
+                        self.observe_reset(active,quota)
+        await inspect(rpc,self.pool)
+        for pid,pool in self.pools.items():
+            if pid==self.pool or not accounts.keys().intersection(pool['members']):continue
+            try:
+                async with self.rpc(pool=pid) as client:await inspect(client,pid)
+            except (RPCError,OSError,TimeoutError,RuntimeError):
+                for key in pool['members']:results.setdefault(key,'unknown')
+        for key,row in accounts.items():
+            row['validation']={'state':results.get(key,'login'),'at':checked}
             if key==self.active and self.live:self.live['validation']=row['validation']
         self.save()
         self.emit()
@@ -370,6 +422,9 @@ class Workspace:
     async def switch(self,rpc,key):
         pending=next((j for j in self.state['jobs'] if not j.get('finished')),None)
         source,profiles=await identities(rpc)
+        if not pending and key not in profiles and (pool:=self.other_pool(key)):
+            await self.switch_pool(rpc,pool,key)
+            return
         if pending:
             if pending['target']!=key or source not in (key,pending['source']):
                 raise RuntimeError('请先完成上次账号切换')
@@ -377,38 +432,45 @@ class Workspace:
         else:
             if key==source:return
             if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
-            if not source:raise RuntimeError('请先登录 Codex')
             self.progress('保存对话')
             await self.refresh(rpc,detail=False)
-            items=await self.capture(rpc,source)
+            items=await self.capture(rpc,source) if source else []
             job=dict(source=source,target=key,items=items,phase='saved',finished=False)
+            job['sourcePool']=job['targetPool']=self.pool
             self.state['jobs'].append(job)
             self.save()
         if source!=key:
             self.progress('切换账号')
             await self.stop_runner()
-            await close_desktop()
+            await close_desktop(self.pool_home())
             try:
                 result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
                                        accountId=profiles[key]['workspace'],allowBrowserLogin=True))
-                if 'auth_url' in result:await rpc.login(result)
+                if 'authUrl' in result:await rpc.login(result)
                 if (await identities(rpc))[0]!=key:
                     raise RuntimeError('Codex 未切换到目标账号')
                 job['phase']='switched'
                 self.save()
             finally:
-                await open_desktop()
+                await open_desktop(self.pool_home())
         elif job['phase']!='opened':
-            await open_desktop()
+            await open_desktop(self.pool_home())
         job['phase']='opened'
         self.save()
         self.progress('恢复对话')
         await self.refresh(rpc)
         if not self.live.get('projects'):await self.projects(rpc)
+        await self.restore_items(rpc,key,job)
+        job.update(phase='done',finished=True)
+        self.save()
+        self.emit()
+
+    async def restore_items(self,rpc,key,job):
         group=self.state['accounts'][key].get('group')
         for previous in self.state['jobs']:
-            same=previous['source']==key
+            same=previous['source']==key and previous.get('sourcePool','default')==self.pool
             shared=group and group==self.state['accounts'].get(previous['source'],{}).get('group')
+            if not same and previous.get('targetPool','default')!=self.pool:continue
             for item in previous['items']:
                 if item['status'] not in ('saved','held','starting','submitting','prepared'):
                     continue
@@ -418,9 +480,71 @@ class Workspace:
                 if item.get('recipient') and item['recipient']!=key:
                     continue
                 await self.resume_item(rpc,key,item)
-        job.update(phase='done',finished=True)
-        self.save()
-        self.emit()
+
+    async def login_pool(self,rpc,key):
+        if key not in self.state['accounts']:raise ValueError('请选择已记录账号')
+        pool=next((pid for pid,p in self.pools.items() if p.get('expected')==key),None)
+        if pool is None:
+            row=self.state['accounts'][key]
+            name=row.get('email') or row['name']
+            while any(p['name']==name for p in self.pools.values()):name+=' · 登录'
+            pool=self.create_pool(name,key)
+        await self.switch_pool(rpc,pool)
+
+    async def switch_pool(self,rpc,target,expected=None):
+        if target not in self.pools:raise ValueError('账号池不存在')
+        home=self.pool_home(target)
+        if target==self.pool:
+            await open_desktop(home)
+            return
+        if any(not j.get('finished') for j in self.state['jobs']):raise RuntimeError('请先完成或结束当前账号交接')
+        async with self.rpc(pool=target) as next_rpc:
+            active,sessions=await identities(next_rpc)
+            if expected and expected not in sessions:
+                self.pools[target]['members']=sorted(sessions)
+                self.save()
+                self.emit()
+                raise RuntimeError('该账号池需要重新登录')
+            source,_=await identities(rpc)
+            items=[]
+            if source:
+                await self.refresh(rpc,record=True,detail=False,expected=source)
+                self.progress('保存对话')
+                items=await self.capture(rpc,source)
+            old=self.pool
+            job=dict(source=source,target=active,sourcePool=old,targetPool=target,items=items,phase='saved',finished=True)
+            # Keep the handoff on disk while the two desktops are closed/opened.
+            if items:
+                self.state['jobs'].append(job)
+                self.save()
+            await self.stop_runner()
+            self.progress('切换账号池')
+            try:
+                await close_desktop(self.pool_home(old))
+                if expected and active!=expected:
+                    profile=sessions[expected]
+                    result=await next_rpc.call('accountSession/switch',dict(sessionId=profile['session'],accountId=profile['workspace'],allowBrowserLogin=True))
+                    if 'authUrl' in result:await next_rpc.login(result)
+                    active,_=await identities(next_rpc)
+                    if active!=expected:raise RuntimeError('Codex 未切换到目标账号')
+                await open_desktop(home)
+            except BaseException:
+                await open_desktop(self.pool_home(old))
+                if items:
+                    self.state['jobs'].remove(job)
+                    self.save()
+                raise
+            self.pool=self.state['activePool']=target
+            self.active=self.live=None
+            self.sessions={}
+            self.checked=False
+            job.update(target=active,phase='opened')
+            self.save()
+            await self.refresh(next_rpc,record=bool(active) and not self.pools[target].get('expected'))
+            if self.active in self.state['accounts']:
+                await self.restore_items(next_rpc,self.active,job)
+                self.save()
+            self.emit()
 
     async def cancel(self,rpc):
         job=next((j for j in self.state['jobs'] if not j.get('finished')),None)
@@ -436,12 +560,12 @@ class Workspace:
         if (await identities(rpc))[0]!=key:raise RuntimeError('接续期间账号已变化')
         if self.runner and self.runner_key!=key:await self.stop_runner()
         if self.runner is None:
-            self.runner=await RPC(self.requests).__aenter__()
+            self.runner=await self.rpc(self.requests).__aenter__()
             self.runner_key=key
         run=self.runner
         if (await identities(run))[0]!=key:
             await self.stop_runner()
-            self.runner=run=await RPC(self.requests).__aenter__()
+            self.runner=run=await self.rpc(self.requests).__aenter__()
             self.runner_key=key
             if (await identities(run))[0]!=key:raise RuntimeError('接续进程的账号不匹配')
         item['recipient']=key
@@ -518,7 +642,7 @@ class Workspace:
         if not item:raise RuntimeError('这条交接记录不属于当前共享组')
         if self.runner and self.runner_key!=key:await self.stop_runner()
         if self.runner is None:
-            self.runner=await RPC(self.requests).__aenter__()
+            self.runner=await self.rpc(self.requests).__aenter__()
             self.runner_key=key
         if (await identities(self.runner))[0]!=key:raise RuntimeError('接续账号已改变')
         tid=item.get('target')

@@ -111,6 +111,45 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         workspace.close_desktop.assert_not_awaited()
         self.assertEqual(self.rpc.active,'A')
 
+    async def test_empty_pool_login_and_return_after_restart(self):
+        from workspace import open_desktop
+        peer=Accounts(self.root)
+        peer.active=None
+        async def session_call(original,client,method,params=None):
+            if method=='accountSession/list':
+                active=client.active
+                return {'activeSessionId':active,'sessions':[] if not active else [
+                    {'sessionId':active,'userId':active,'displayName':active,'selectedWorkspaceAccountId':active,
+                     'workspaces':[{'accountId':active,'kind':'personal'}]}]}
+            return await original(method,params)
+        from functools import partial
+        peer.call=partial(session_call,peer.call,peer)
+        self.rpc.call=partial(session_call,self.rpc.call,self.rpc)
+        desk=self.desk
+        pid=desk.create_pool('工作')
+        home=desk.pool_home(pid)
+        def api(*args,pool=None):return peer if (pool or desk.pool)==pid else self.rpc
+        desk.rpc=api
+        await desk.switch_pool(self.rpc,pid)
+        self.assertEqual(open_desktop.await_args.args,(home,))
+        self.assertIsNone(desk.active)
+        self.assertTrue(desk.view()['accounts']['A/A']['signed'])
+        peer.active='B'
+        await desk.refresh(peer)
+        self.assertEqual(desk.active,'B/B')
+        self.assertEqual(desk.pools[pid]['members'],['B/B'])
+        desk=self.reopen()
+        desk.rpc=api
+        await desk.refresh(peer)
+        await desk.switch(peer,'A/A')
+        self.assertEqual(desk.pool,'default')
+        self.assertEqual(open_desktop.await_args.args,(None,))
+        self.assertEqual(desk.active,'A/A')
+        self.assertEqual(peer.active,'B')
+        await desk.switch(self.rpc,'B/B')
+        self.assertEqual(desk.pool,pid)
+        self.assertFalse(any(self.root.rglob('auth.json')))
+
 
 if __name__=='__main__':unittest.main()
 

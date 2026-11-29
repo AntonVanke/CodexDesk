@@ -6,8 +6,8 @@ from pathlib import Path
 CODEX_HOME = Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))
 
 
-def read_account():
-    path = CODEX_HOME/'auth.json'
+def read_account(home=None):
+    path = (home or CODEX_HOME)/'auth.json'
     if not path.exists():
         return None
     auth = json.loads(path.read_text(encoding='utf-8'))

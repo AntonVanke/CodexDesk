@@ -175,6 +175,8 @@ class Window(QWidget):
         self.tray_menu=menu=QMenu(self)
         menu.addSection('快速切换账号')
         self.account_separator=menu.addSeparator()
+        self.pool_menu=menu.addMenu('切换账号池')
+        self.pool_menu.aboutToShow.connect(self.populate_pools)
         self.tray_accounts={}
         self.switch_from_tray=False
         menu.addAction('打开 Codex Desk', self.restore)
@@ -383,8 +385,8 @@ class Window(QWidget):
             self.advice.setVisible(bool(hint))
             if hint:
                 text=suggestion_text(hint,self.home.data['accounts'])
-                self.advice.setText(text+('  ›' if hint[1] else ''))
-                self.advice.setEnabled(bool(hint[1]))
+                self.advice.setText(text+('  ›' if hint[1] or hint[0]=='check' else ''))
+                self.advice.setEnabled(bool(hint[1]) or hint[0]=='check')
                 if not self.isVisible() and (not prior or prior[:2]!=hint[:2]):
                     self.notice_action=self.show_quick_panel
                     self.tray.showMessage('当前账号额度已尽',text)
@@ -393,8 +395,10 @@ class Window(QWidget):
     def follow_suggestion(self):
         if not self.suggestion:return
         kind,key,_=self.suggestion
-        if kind=='switch':
+        if kind in ('switch','login'):
             self.home.switch_to(key)
+        elif kind=='check' and not self.home.busy:
+            self.bridge.desk_action('verify')
         elif key is not None:
             for index in range(self.home.list.count()):
                 item=self.home.list.item(index)
@@ -411,6 +415,16 @@ class Window(QWidget):
     def quick_switch(self,key):
         self.quick.hide()
         self.tray_switch(key)
+
+    def populate_pools(self):
+        self.pool_menu.clear()
+        data=self.home.data
+        for key,name in data.get('pools',{'default':'默认账号池'}).items():
+            action=self.pool_menu.addAction(name.replace('&','&&'))
+            action.setCheckable(True)
+            action.setChecked(key==data.get('activePool','default'))
+            action.setEnabled(not action.isChecked() and not self.home.busy and not data.get('pending'))
+            action.triggered.connect(lambda checked=False,k=key:self.bridge.desk_action('pool_switch',k))
 
     def refresh_tray_accounts(self):
         menu=self.tray_menu

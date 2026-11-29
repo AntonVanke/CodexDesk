@@ -9,7 +9,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QFrame, QScrollArea, QProgressBar, QDialogButtonBox, QLineEdit, QSizePolicy,
-    QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView,
+    QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView, QComboBox, QInputDialog,
 )
 
 VALIDATION = {'online':'在线有效', 'present':'本机有会话，待在线验证', 'login':'需要登录', 'unknown':'暂未验证'}
@@ -52,8 +52,8 @@ def remaining_color(percent):
 
 
 def main_window(row):
-    windows=[w for w in row.get('windows',[]) if w['bucket']=='codex']
-    return max(windows,key=lambda w:w['minutes'] or 0,default={})
+    windows=[w for w in row.get('windows',[]) if w['bucket']=='codex' and w.get('remaining') is not None]
+    return min(windows,key=lambda w:(w['remaining'],-(w['minutes'] or 0)),default={})
 
 
 def pill(text,role):
@@ -135,15 +135,32 @@ class Workbench(GlassBackdrop):
         self.verify.clicked.connect(lambda:self.action.emit('verify',None))
         head.addWidget(self.verify)
         left.addLayout(head)
+        pool_row=QHBoxLayout()
+        self.pool_picker=QComboBox()
+        self.pool_picker.setObjectName('poolPicker')
+        self.pool_picker.setAccessibleName('切换账号池')
+        self.pool_picker.setToolTip('选择账号池并重新打开 Codex')
+        self.pool_picker.activated.connect(self.choose_pool)
+        self.pool_picker.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+        pool_row.addWidget(self.pool_picker,1)
+        self.add_pool=QPushButton('新建池')
+        self.add_pool.setToolTip('新建账号池')
+        self.add_pool.clicked.connect(self.create_pool)
+        pool_row.addWidget(self.add_pool)
+        left.addLayout(pool_row)
         self.list=QListWidget()
         self.list.setFrameShape(QFrame.Shape.NoFrame)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list.setSpacing(2)
         self.list.currentItemChanged.connect(self.choose)
+        self.list.itemDoubleClicked.connect(lambda item:self.switch_to(item.data(Qt.ItemDataRole.UserRole)))
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self.show_account_menu)
         left.addWidget(self.list,1)
+        self.cancel_handoff=QPushButton('结束上次交接')
+        self.cancel_handoff.clicked.connect(lambda:self.action.emit('cancel',None))
+        left.addWidget(self.cancel_handoff)
         self.record=QPushButton('＋  记录当前账号')
         self.record.clicked.connect(lambda:self.action.emit('record',None))
         left.addWidget(self.record)
@@ -227,11 +244,27 @@ class Workbench(GlassBackdrop):
             self.selected=item.data(Qt.ItemDataRole.UserRole)
             self.details()
 
+    def create_pool(self):
+        name,ok=QInputDialog.getText(self,'新建账号池','账号池名称')
+        if ok and name.strip():self.action.emit('pool_create',name.strip())
+
+    def choose_pool(self,index):
+        key=self.pool_picker.itemData(index)
+        active=self.data.get('activePool','default')
+        self.pool_picker.setCurrentIndex(self.pool_picker.findData(active))
+        self.action.emit('pool_switch',key)
+
     def show_state(self,data):
         previous=self.data['active']
+        previous_pool=self.data.get('activePool')
         self.data=data
-        if self.selected not in data['accounts'] or previous!=data['active']:
-            self.selected=data['active'] or next(iter(data['accounts']),None)
+        pools=data.get('pools',{'default':'默认账号池'})
+        if list(pools.items())!=[(self.pool_picker.itemData(i),self.pool_picker.itemText(i)) for i in range(self.pool_picker.count())]:
+            self.pool_picker.clear()
+            for pid,name in pools.items():self.pool_picker.addItem(name,pid)
+        self.pool_picker.setCurrentIndex(self.pool_picker.findData(data.get('activePool','default')))
+        if self.selected not in data['accounts'] or previous!=data['active'] or previous_pool!=data.get('activePool'):
+            self.selected=data['active']
         signature=[(key,a['name'],a.get('plan'),main_window(a).get('remaining'),a['recorded'],
                     key==data['active'],a.get('space'),a.get('validation',{}).get('state')) for key,a in data['accounts'].items()]
         if signature!=self.list_sig:
@@ -275,12 +308,12 @@ class Workbench(GlassBackdrop):
     def can_switch(self,key):
         account=self.data['accounts'].get(key,{})
         pending=self.data.get('pending')
-        return (not self.busy and bool(self.data['active']) and bool(account.get('signed'))
+        return (not self.busy and bool(account) and account.get('signed') is not None
                 and pending in (None,key) and (key!=self.data['active'] or pending==key))
 
     def switch_to(self,key,action='switch'):
         if self.can_switch(key):
-            self.action.emit(action,key)
+            self.action.emit('pool_login' if self.data['accounts'][key].get('signed') is False else action,key)
 
     def fill_account_menu(self,menu,key):
         menu.clear()
@@ -289,6 +322,7 @@ class Workbench(GlassBackdrop):
         current=key==self.data['active']
         if not current or self.data.get('pending')==key:
             text='继续切换' if self.data.get('pending')==key else '切换到此账号'
+            if account.get('signed') is False:text='切至独立池并登录'
             menu.addAction(text,lambda:self.switch_to(key)).setEnabled(self.can_switch(key))
         if not current and account.get('signed'):
             menu.addAction('切换并在线验证',lambda:self.switch_to(key,'switch_verify')).setEnabled(self.can_switch(key))
@@ -326,11 +360,16 @@ class Workbench(GlassBackdrop):
             '当前账号' if current else '需要登录' if a.get('signed') is False else '') if x))
         self.switch.setVisible(bool(a) and (not current or pending==self.selected))
         self.switch.setText('继续切换' if pending==self.selected else '切换账号')
+        if a.get('signed') is False:self.switch.setText('切换并登录')
         self.switch.setEnabled(self.can_switch(self.selected))
         active=self.data['accounts'].get(self.data['active'],{})
         self.record.setEnabled(not self.busy and bool(active) and not active.get('recorded'))
         self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
+        self.pool_picker.setEnabled(not self.busy and not pending)
+        self.add_pool.setEnabled(not self.busy)
+        self.cancel_handoff.setVisible(bool(pending))
+        self.cancel_handoff.setEnabled(not self.busy)
         self.edit.setVisible(bool(a.get('recorded')))
         self.action_divider.setVisible(not self.edit.isHidden() or not self.switch.isHidden())
         self.edit.setEnabled(not self.busy)
@@ -349,19 +388,12 @@ class Workbench(GlassBackdrop):
         box.setContentsMargins(0,3,4,6)
         box.setSpacing(9)
         if not a:
-            box.addWidget(plain('登录 Codex 后即可记录账号。','muted'))
+            pool_name=self.pool_picker.currentText()
+            box.addWidget(plain(f'在「{pool_name}」中登录 Codex。' if pool_name else '登录 Codex 后即可记录账号。','muted'))
             login=QPushButton('打开 Codex')
             login.clicked.connect(lambda:self.action.emit('login',None))
             box.addWidget(login)
         else:
-            if not current and a.get('signed') is False:
-                login=QPushButton('在 Codex 重新登录')
-                login.clicked.connect(lambda:self.action.emit('login',None))
-                box.addWidget(login)
-            if pending and current and not self.busy:
-                cancel=QPushButton('结束本次交接')
-                cancel.clicked.connect(lambda:self.action.emit('cancel',None))
-                box.addWidget(cancel)
             if self.page==0:self.overview(box,a,current)
             elif self.page==1:self.projects(box,a,current)
             else:self.handovers(box,current)
