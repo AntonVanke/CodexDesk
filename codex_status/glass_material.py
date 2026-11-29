@@ -78,8 +78,20 @@ class GlassBackdrop(QWidget):
     def paintEvent(self,event):
         p=QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing|QPainter.RenderHint.SmoothPixmapTransform)
-        if self.reduced:p.fillRect(self.rect(),QColor('#292b30' if self.dark else '#e5e8ed'))
-        elif not self.native:p.drawImage(self.rect(),self.texture)
+        if self.reduced:
+            p.fillRect(self.rect(),QColor('#292b30' if self.dark else '#e5e8ed'))
+        else:
+            if self.native:
+                # The transparent cutouts expose the two AppKit views beneath the Qt backing store.
+                field=QPainterPath()
+                field.addRect(QRectF(self.rect()))
+                for surface in self.surfaces:
+                    if surface.isVisibleTo(self):
+                        rect=QRectF(surface.rect()).translated(surface.mapTo(self,QPoint()))
+                        field=field.subtracted(rounded(rect,surface.radius))
+                p.setClipPath(field)
+            p.drawImage(self.rect(),self.texture)
+            p.setClipping(False)
         for surface in self.surfaces:
             if not surface.isVisibleTo(self):continue
             rect=QRectF(surface.rect()).translated(surface.mapTo(self,QPoint()))
@@ -105,25 +117,28 @@ class GlassSurface(QFrame):
         if scene.reduced:
             p.fillPath(outline,QColor('#303238' if scene.dark else '#f0f2f5'))
         else:
-            if not scene.native:
-                point=self.mapTo(scene,QPoint())
-                crop=QRectF(point.x(),point.y(),self.width(),self.height())
-                crop.translate(crop.width()*.022,crop.height()*.015)
-                crop.setSize(crop.size()*.95)
-                p.setClipPath(outline)
-                sx=scene.soft.width()/scene.width()
-                sy=scene.soft.height()/scene.height()
-                p.drawImage(rect,scene.soft,QRectF(crop.x()*sx,crop.y()*sy,crop.width()*sx,crop.height()*sy))
-                # The curved edge samples farther from the centre than the frosted face.
-                for width,shift in ((5,5),(2,11)):
-                    inner=rounded(rect.adjusted(width,width,-width,-width),self.radius-width)
-                    p.setClipPath(outline.subtracted(inner))
-                    source=crop.adjusted(-shift,-shift,shift,shift)
-                    sx=scene.texture.width()/scene.width()
-                    sy=scene.texture.height()/scene.height()
-                    p.drawImage(rect,scene.texture,QRectF(source.x()*sx,source.y()*sy,source.width()*sx,source.height()*sy))
-                p.setClipping(False)
+            point=self.mapTo(scene,QPoint())
+            crop=QRectF(point.x(),point.y(),self.width(),self.height())
+            crop.translate(crop.width()*.022,crop.height()*.015)
+            crop.setSize(crop.size()*.95)
+            p.setClipPath(outline)
+            if scene.native:p.setOpacity(.52)
+            sx=scene.soft.width()/scene.width()
+            sy=scene.soft.height()/scene.height()
+            p.drawImage(rect,scene.soft,QRectF(crop.x()*sx,crop.y()*sy,crop.width()*sx,crop.height()*sy))
+            # The curved edge samples farther from the centre than the frosted face.
+            if scene.native:p.setOpacity(.74)
+            for width,shift in ((5,5),(2,11)):
+                inner=rounded(rect.adjusted(width,width,-width,-width),self.radius-width)
+                p.setClipPath(outline.subtracted(inner))
+                source=crop.adjusted(-shift,-shift,shift,shift)
+                sx=scene.texture.width()/scene.width()
+                sy=scene.texture.height()/scene.height()
+                p.drawImage(rect,scene.texture,QRectF(source.x()*sx,source.y()*sy,source.width()*sx,source.height()*sy))
+            p.setClipping(False)
+            p.setOpacity(1)
             if scene.dark:film=['#582b3447','#38262b38','#62212a38']
+            elif scene.native:film=['#54ffffff','#20fcfdff','#38f1f7ff']
             else:film=['#94ffffff','#4ffcfdff','#68f1f7ff']
             p.fillPath(outline,gradient(0,0,rect.width(),rect.height(),[(0,film[0]),(.52,film[1]),(1,film[2])]))
         edge=gradient(0,0,rect.width(),rect.height(),[(0,'#f8ffffff'),(.38,'#94ffffff'),(.66,'#63748398'),(1,'#d1ffffff')])
