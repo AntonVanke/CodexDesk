@@ -49,7 +49,7 @@ NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
 window.raise_()
 window.activateWindow()
 QTest.qWait(650)
-print('Native material:', window.glass.layer.className(), flush=True)
+print('Native material:', window.glass.layer.className(), 'reduced transparency:', window.glass.opaque, flush=True)
 assert window.glass.layer.window() and window.glass.layer.frame().size.width > 0
 out = Path('dist')
 out.mkdir(exist_ok=True)

@@ -24,7 +24,9 @@ jobs:
           architecture: arm64
       - run: python -m pip install -r ../requirements-dev.txt
       - name: Capture desktop and account menu on macOS
-        run: python ../.github/scripts/capture_macos.py
+        run: |
+          defaults write com.apple.universalaccess reduceTransparency -bool false
+          python ../.github/scripts/capture_macos.py
       - uses: actions/upload-artifact@v4
         with:
           name: mac-screenshots
@@ -95,6 +97,12 @@ jobs:
         run: |
           tag=v$(jq -r .app.version codex_status/update.json)
           [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || exit 0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+            git diff --quiet "$tag" HEAD -- codex_status
+            gh release upload "$tag" packages/CodexDesk-macOS-*.png --clobber
+            exit 0
+          fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
             --notes '右键托盘图标即可选择账号并交接对话。右键账号可切换、记录、编辑、移除或复制邮箱，右键项目可打开文件夹和复制路径。随附 macOS 26 原生窗口及右键菜单实拍截图，使用示例账号。Mac 安装包为 ad hoc 签名，未经 Apple 公证。内置屏幕固件 v1.6.0。'
