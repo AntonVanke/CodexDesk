@@ -59,15 +59,30 @@ def app_icon():
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor('#132d29'))
+    painter.setBrush(QColor('#241b31'))
     painter.drawRoundedRect(4, 4, 120, 120, 30, 30)
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(QColor('#80e8ba'), 12, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setPen(QPen(QColor('#d8a5f1'), 12, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     painter.drawArc(29, 29, 70, 70, 42 * 16, 276 * 16)
-    painter.setPen(QPen(QColor('#e1fff0'), 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setPen(QPen(QColor('#f4e8ff'), 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     painter.drawLine(68, 64, 87, 64)
     painter.end()
     return QIcon(pixmap)
+
+
+def status_item_icon():
+    pixmap=QPixmap(44,44)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter=QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(Qt.GlobalColor.black,4.5,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap))
+    painter.drawArc(7,7,30,30,42*16,276*16)
+    painter.drawLine(24,22,34,22)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    icon=QIcon(pixmap)
+    icon.setIsMask(True)
+    return icon
 
 
 STYLE = (ASSETS/'dusk.qss').read_text(encoding='utf8').replace('@FONT@',UI_FONT).replace('@CHECK@',(ASSETS/'check.svg').as_posix())
@@ -182,7 +197,7 @@ class Window(QWidget):
         self.brightness_slider.valueChanged.connect(self.change_brightness)
         self.startup_check.toggled.connect(self.change_startup)
         self.sync_button.clicked.connect(self.manual_sync)
-        self.tray = QSystemTrayIcon(icon, self)
+        self.tray = QSystemTrayIcon(status_item_icon() if sys.platform=='darwin' else icon,self)
         self.tray.setToolTip('Codex Desk · 账号工作台')
         self.tray_menu=menu=QMenu(self)
         menu.addSection('快速切换账号')

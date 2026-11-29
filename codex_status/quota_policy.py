@@ -27,11 +27,13 @@ def recommendation(data,now=None):
 
     def status(key,row):
         windows=codex_windows(row)
-        if not windows or not row.get('updated'):return 'unknown'
-        if key!=active and (now-row['updated']>86400 or any(w.get('reset') and w['reset']<=now for w in windows)):
-            return 'unknown'
+        if not row.get('updated'):return 'unknown'
+        if key!=active:
+            if now-row['updated']>86400:return 'unknown'
+            if any(w['remaining']==0 and (w.get('reset') or 0)>now for w in windows):return 'empty'
+            if any(w.get('reset') and w['reset']<=now for w in windows) or not windows:return 'unknown'
         if row.get('allowed') is False or limits(row)==0:return 'empty'
-        return 'available' if row.get('allowed') is True else 'unknown'
+        return 'available' if windows and row.get('allowed') is True else 'unknown'
 
     if status(active,accounts[active])!='empty':return None
     rows={k:a for k,a in accounts.items() if a.get('signed') and (k==active or a.get('recorded'))}

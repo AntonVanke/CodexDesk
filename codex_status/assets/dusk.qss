@@ -7,6 +7,7 @@ QFrame#surface, QFrame#workspacePanel, QFrame#hero, QFrame#quickPanel, QFrame#se
 QFrame#workspacePanel { background: rgba(23,18,32,183); }
 QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 rgba(43,32,60,232),stop:1 rgba(38,26,53,201)); }
 QFrame#quickPanel, QFrame#settings { background: #211b2b; }
+QFrame#quickPanel { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #302438,stop:.45 #211b2b,stop:1 #302039); }
 QFrame#divider { background: #41354e; max-height: 1px; border: none; }
 QLabel#title { font-size: 23px; font-weight: 650; }
 QLabel#brand { font-size: 17px; font-weight: 650; }
