@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 VALIDATION = {'online':'在线有效', 'present':'本机有会话，待在线验证', 'login':'需要登录', 'unknown':'暂未验证'}
-BILLING = 'https://chatgpt.com/#settings/Subscription'
+BILLING = 'https://chatgpt.com/#settings/Billing'
 
 
 def plain(text='', role=None):

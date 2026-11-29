@@ -6,6 +6,9 @@ on:
     paths: ['codex_status/**', '.github/workflows/mac-arm.yml']
 permissions:
   contents: write
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   package:
     runs-on: macos-26
@@ -100,6 +103,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=v$(jq -r .app.version codex_status/update.json)
+          [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || exit 0
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
             --notes 'Windows x64 与 Apple Silicon Mac 双平台发布。账号徽章、验证、保留数据的移除、本期订阅有效期、折叠的项目同步记录和蓝牙状态圆点。Mac 使用原生玻璃材质，支持减少透明度与动态效果。Mac 安装包为 ad hoc 签名，未经 Apple 公证。内置屏幕固件 v1.6.0。'

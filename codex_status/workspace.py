@@ -304,7 +304,7 @@ class Workspace:
             if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
             if not source:raise RuntimeError('请先登录 Codex')
             self.progress('保存对话')
-            await self.refresh(rpc,record=source not in self.removed,detail=False)
+            await self.refresh(rpc,detail=False)
             items=await self.capture(rpc,source)
             job=dict(source=source,target=key,items=items,phase='saved',finished=False)
             self.state['jobs'].append(job)
