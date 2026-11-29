@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from quota_policy import recommendation
+from quota_policy import recommendation, reset_detected, reset_snapshot
 from workspace import Workspace
 
 
@@ -14,6 +14,14 @@ def account(remaining,until,now=1000):
 
 
 class QuotaTests(unittest.IsolatedAsyncioTestCase):
+    def test_redeemed_credit_disappears_from_available_list(self):
+        before=reset_snapshot(account(27,3000))
+        after=reset_snapshot(dict(account(100,6000),available=0,credits=[]))
+        self.assertTrue(reset_detected(before,after,1100))
+        self.assertFalse(reset_detected(before,dict(after,windows=before['windows']),1100))
+        before['expires']['card']=1080
+        self.assertFalse(reset_detected(before,after,1100))
+
     def test_recommendation(self):
         rows={'a':account(0,1800),'b':account(80,1900),'c':account(72,1700)}
         data=dict(active='a',accounts=rows)

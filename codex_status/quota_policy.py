@@ -56,7 +56,9 @@ def recommendation(data,now=None):
 
 
 def reset_snapshot(quota):
-    return dict(allowed=quota.get('allowed'),cards={c['id']:c['status'] for c in quota.get('credits',[]) if c.get('id')},
+    return dict(allowed=quota.get('allowed'),available=quota.get('available'),
+                cards={c['id']:c['status'] for c in quota.get('credits',[]) if c.get('id')},
+                expires={c['id']:c.get('expiresAt') for c in quota.get('credits',[]) if c.get('id') and c['status']=='available'},
                 windows={str(w.get('minutes') or w['slot']):[w['remaining'],w.get('reset')] for w in codex_windows(quota)})
 
 
@@ -65,9 +67,12 @@ def reset_detected(previous,current,now):
     if any(old in ('available','redeeming') and current['cards'].get(key)=='redeemed'
            for key,old in previous['cards'].items()):return True
     if previous['allowed'] is False and current['allowed'] is True:return True
+    count=previous.get('available')
+    redeemed=(count is not None and current.get('available') is not None and current['available']<count
+              and not any(expiry and expiry<=now and key not in current['cards'] for key,expiry in previous.get('expires',{}).items()))
     for key,(remaining,_) in current['windows'].items():
         if key in previous['windows']:
             before,deadline=previous['windows'][key]
-            if remaining>before and (before==0 or (deadline and deadline<=now)):
+            if remaining>before and (before==0 or redeemed or (deadline and deadline<=now)):
                 return True
     return False
