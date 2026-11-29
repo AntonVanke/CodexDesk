@@ -103,7 +103,7 @@ class DesktopBridge:
                         elif action=='projects':
                             await self.desk.projects(rpc)
                         else:
-                            await self.desk.refresh(rpc,record=action=='record')
+                            await self.desk.refresh(rpc,record=action=='record',expected=args)
                     self.publish_quota()
                 self.events.stage.emit({'projects':'项目清单已同步','switch':'账号切换完成','record':'当前账号已记录',
                                         'configure':'账号设置已保存','refresh':'账号清单已更新',

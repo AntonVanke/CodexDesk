@@ -208,7 +208,7 @@ class Window(QWidget):
         self.build_ui()
         self.events = Events()
         self.bridge = DesktopBridge(self.events, self.address, self.screen_profile())
-        self.events.workspace.connect(self.home.show_state)
+        self.events.workspace.connect(self.workspace_updated)
         self.events.stage.connect(self.operation_status)
         self.events.working.connect(self.operation_busy)
         self.events.request.connect(self.native_request)
@@ -236,7 +236,11 @@ class Window(QWidget):
         self.sync_button.clicked.connect(self.manual_sync)
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip('Codex Desk · 账号工作台')
-        menu = QMenu()
+        menu = QMenu(self)
+        menu.addSection('快速切换账号')
+        self.account_separator=menu.addSeparator()
+        self.tray_accounts={}
+        self.switch_from_tray=False
         menu.addAction('打开 Codex Desk', self.restore)
         menu.addAction('手动同步', self.manual_sync)
         self.release_action=menu.addAction('查看更新',self.open_release)
@@ -244,6 +248,7 @@ class Window(QWidget):
         menu.addSeparator()
         self.quit_action=menu.addAction('退出应用', self.quit)
         self.tray.setContextMenu(menu)
+        self.refresh_tray_accounts()
         self.tray.activated.connect(self.tray_activated)
         self.tray.messageClicked.connect(self.open_release)
         self.tray.show()
@@ -426,9 +431,54 @@ class Window(QWidget):
         self.release_button.hide();controls.addWidget(self.release_button)
         self.refresh_pairing_ui()
 
+    def workspace_updated(self,data):
+        self.home.show_state(data)
+        self.refresh_tray_accounts()
+
+    def refresh_tray_accounts(self):
+        menu=self.tray.contextMenu()
+        data=self.home.data
+        accounts=data['accounts']
+        keys=list(accounts) or [None]
+        for key in self.tray_accounts.keys()-set(keys):
+            old=self.tray_accounts.pop(key)
+            menu.removeAction(old)
+            old.deleteLater()
+        for key in keys:
+            action=self.tray_accounts.get(key)
+            if action is None:
+                action=QAction(menu)
+                action.setCheckable(key is not None)
+                action.triggered.connect(lambda checked=False,k=key:self.tray_switch(k))
+                menu.insertAction(self.account_separator,action)
+                self.tray_accounts[key]=action
+            if key is None:
+                action.setText('暂无记录账号')
+                action.setEnabled(False)
+                continue
+            account=accounts[key]
+            current=key==data['active']
+            identity=account.get('email') or account['name']
+            parts=[identity,account.get('space')]
+            if data.get('pending')==key:parts.append('继续切换')
+            elif account.get('signed') is False:parts.append('需要登录')
+            action.setText(' · '.join(filter(None,parts)).replace('&','&&'))
+            action.setChecked(current)
+            action.setEnabled(self.home.can_switch(key))
+
+    def tray_switch(self,key):
+        if self.home.can_switch(key) and not self.switch_from_tray:
+            self.switch_from_tray=True
+            self.home.switch_to(key)
+
     def operation_busy(self,busy):
         self.home.busy=busy
         self.home.details()
+        self.refresh_tray_accounts()
+        if not busy and self.switch_from_tray:
+            self.switch_from_tray=False
+            if self.status.text()!='账号切换完成':
+                self.restore()
 
     def operation_status(self,text):
         self.status.setText(text)

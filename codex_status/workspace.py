@@ -118,8 +118,10 @@ class Workspace:
     def emit(self):
         self.notify(self.view())
 
-    async def refresh(self, rpc, record=False, detail=True):
+    async def refresh(self, rpc, record=False, detail=True,expected=None):
         active,sessions=await identities(rpc)
+        if record and expected is not None and expected!=active:
+            raise RuntimeError('当前账号已变化，请重新选择')
         changed=active!=self.active
         self.sessions=sessions
         self.checked=True

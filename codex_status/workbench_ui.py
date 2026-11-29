@@ -1,6 +1,7 @@
 from datetime import date, datetime
+from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QSize, QTimer
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -124,6 +125,8 @@ class Workbench(QWidget):
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list.setSpacing(2)
         self.list.currentItemChanged.connect(self.choose)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.show_account_menu)
         left.addWidget(self.list,1)
         self.record=QPushButton('＋  记录当前账号')
         self.record.clicked.connect(lambda:self.action.emit('record',None))
@@ -149,13 +152,11 @@ class Workbench(QWidget):
         bar.addStretch()
         self.switch=QPushButton('切换账号')
         self.switch.setObjectName('primary')
-        self.switch.clicked.connect(lambda:self.action.emit('switch',self.selected))
+        self.switch.clicked.connect(lambda:self.switch_to(self.selected))
         bar.addWidget(self.switch)
         self.edit=QPushButton('管理')
         menu=QMenu(self.edit)
-        menu.addAction('编辑账号',self.edit_account)
-        self.verify_selected=menu.addAction('切换并在线验证',lambda:self.action.emit('switch_verify',self.selected))
-        menu.addAction('从列表移除',self.remove_account)
+        menu.aboutToShow.connect(lambda:self.fill_account_menu(menu,self.selected))
         self.edit.setMenu(menu)
         bar.addWidget(self.edit)
         right.addLayout(bar)
@@ -215,10 +216,49 @@ class Workbench(QWidget):
             self.list.blockSignals(False)
         self.details()
 
-    def remove_account(self):
-        a=self.data['accounts'][self.selected]
+    def can_switch(self,key):
+        account=self.data['accounts'].get(key,{})
+        pending=self.data.get('pending')
+        return (not self.busy and bool(self.data['active']) and bool(account.get('signed'))
+                and pending in (None,key) and (key!=self.data['active'] or pending==key))
+
+    def switch_to(self,key,action='switch'):
+        if self.can_switch(key):
+            self.action.emit(action,key)
+
+    def fill_account_menu(self,menu,key):
+        menu.clear()
+        account=self.data['accounts'].get(key)
+        if not account:return
+        current=key==self.data['active']
+        if not current or self.data.get('pending')==key:
+            text='继续切换' if self.data.get('pending')==key else '切换到此账号'
+            menu.addAction(text,lambda:self.switch_to(key)).setEnabled(self.can_switch(key))
+        if not current and account.get('signed'):
+            menu.addAction('切换并在线验证',lambda:self.switch_to(key,'switch_verify')).setEnabled(self.can_switch(key))
+        if current and not account.get('recorded'):
+            menu.addAction('记录当前账号',lambda:self.action.emit('record',key) if self.data['active']==key else None).setEnabled(not self.busy)
+        if account.get('email'):
+            menu.addAction('复制邮箱',lambda:QGuiApplication.clipboard().setText(account['email']))
+        if account.get('recorded'):
+            menu.addSeparator()
+            menu.addAction('编辑账号',lambda:self.edit_account(key)).setEnabled(not self.busy)
+            menu.addAction('从列表移除',lambda:self.remove_account(key)).setEnabled(not self.busy)
+
+    def show_account_menu(self,point):
+        item=self.list.itemAt(point)
+        if not item:return
+        self.list.setCurrentItem(item)
+        menu=QMenu(self.list)
+        self.fill_account_menu(menu,item.data(Qt.ItemDataRole.UserRole))
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(self.list.viewport().mapToGlobal(point))
+
+    def remove_account(self,key):
+        a=self.data['accounts'].get(key)
+        if not a or not a.get('recorded'):return
         if QMessageBox.question(self,'从列表移除',f'移除 {a["name"]}？项目、对话和账号记录会保留，再次记录即可恢复。')==QMessageBox.StandardButton.Yes:
-            self.action.emit('remove',self.selected)
+            self.action.emit('remove',key)
 
     def details(self):
         a=self.data['accounts'].get(self.selected,{})
@@ -230,15 +270,13 @@ class Workbench(QWidget):
             '当前账号' if current else '需要登录' if a.get('signed') is False else '') if x))
         self.switch.setVisible(bool(a) and (not current or pending==self.selected))
         self.switch.setText('继续切换' if pending==self.selected else '切换账号')
-        self.switch.setEnabled(not self.busy and bool(a.get('signed')) and pending in (None,self.selected))
+        self.switch.setEnabled(self.can_switch(self.selected))
         active=self.data['accounts'].get(self.data['active'],{})
         self.record.setEnabled(not self.busy and bool(active) and not active.get('recorded'))
         self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
         self.edit.setVisible(bool(a.get('recorded')))
         self.edit.setEnabled(not self.busy)
-        self.verify_selected.setVisible(not current and bool(a.get('signed')))
-        self.verify_selected.setEnabled(pending in (None,self.selected))
         key=(self.selected,self.page)
         signature=(key,current,a,self.busy,pending,self.tasks if current and self.page==0 else None,
                    self.data.get('jobs') if self.page==2 else None,self.selected in self.expanded)
@@ -338,6 +376,9 @@ class Workbench(QWidget):
             item=card(box)
             row(item,p['name'],f"{len(p.get('threads',[]))} 个对话")
             for root in p['roots']:item.addWidget(ElidedLabel(root['path'],'muted'))
+            frame=item.parentWidget()
+            frame.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            frame.customContextMenuRequested.connect(lambda pos,f=frame,roots=p['roots']:self.project_menu(f,pos,roots))
         if not projects:box.addWidget(plain('暂无本机项目记录','muted'))
         changes=a.get('projectChanges',[])
         if changes:
@@ -352,6 +393,16 @@ class Workbench(QWidget):
     def toggle_history(self):
         self.expanded.symmetric_difference_update({self.selected})
         self.details()
+
+    def project_menu(self,frame,pos,roots):
+        menu=QMenu(frame)
+        for root in roots:
+            path=root['path']
+            group=menu if len(roots)==1 else menu.addMenu(path.replace('&','&&'))
+            group.addAction('打开项目文件夹',lambda checked=False,p=path:QDesktopServices.openUrl(QUrl.fromLocalFile(p))).setEnabled(Path(path).is_dir())
+            group.addAction('复制项目路径',lambda checked=False,p=path:QGuiApplication.clipboard().setText(p))
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(frame.mapToGlobal(pos))
 
     def handovers(self,box,current):
         count=0
@@ -383,8 +434,9 @@ class Workbench(QWidget):
         buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);layout.addWidget(buttons)
         if dlg.exec() and reply.toPlainText().strip():self.action.emit('answer',(item['messageId'],reply.toPlainText().strip()))
 
-    def edit_account(self):
-        a=self.data['accounts'][self.selected]
+    def edit_account(self,key):
+        a=self.data['accounts'].get(key)
+        if not a or not a.get('recorded'):return
         dlg=QDialog(self);dlg.setWindowTitle('账号设置');form=QFormLayout(dlg)
         group=QLineEdit(a.get('group',''));group.setPlaceholderText('同组账号可共享项目和交接摘要')
         expiry=QLineEdit(a.get('expiry',''));expiry.setPlaceholderText('YYYY-MM-DD')
@@ -396,5 +448,5 @@ class Workbench(QWidget):
                 if expiry.text():date.fromisoformat(expiry.text())
             except ValueError:
                 QMessageBox.information(self,'订阅到期','请输入 YYYY-MM-DD 格式的日期');return
-            self.action.emit('configure',(self.selected,group.text(),expiry.text()))
+            self.action.emit('configure',(key,group.text(),expiry.text()))
 
