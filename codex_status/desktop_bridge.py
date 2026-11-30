@@ -106,7 +106,7 @@ class DesktopBridge:
                 elif action=='remove':
                     self.desk.remove(args)
                 elif action=='pool_create':
-                    self.desk.create_pool(args)
+                    await self.desk.add_slot()
                 elif action=='open':
                     await open_desktop('codex://threads/'+str(uuid.UUID(args)))
                 elif action=='reload_desktop':
@@ -141,7 +141,7 @@ class DesktopBridge:
                 self.events.stage.emit({'projects':'项目清单已同步','switch':'正在确认 Codex 窗口','record':'当前账号已记录',
                                         'configure':'账号设置已保存','refresh':'账号清单已更新',
                                         'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成',
-                                        'switch_verify':'正在确认 Codex 窗口','pool_create':'账号池已创建',
+                                        'switch_verify':'正在确认 Codex 窗口','pool_create':'账号槽已添加',
                                         'pool_switch':'正在确认 Codex 窗口','pool_login':'正在确认 Codex 窗口'}.get(action,''))
                 if switching:
                     self.events.reload_needed.emit(False)

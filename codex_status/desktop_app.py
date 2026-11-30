@@ -173,7 +173,7 @@ class Window(QWidget):
         self.tray_menu=menu=QMenu(self)
         menu.addSection('快速切换账号')
         self.account_separator=menu.addSeparator()
-        self.pool_menu=menu.addMenu('切换账号池')
+        self.pool_menu=menu.addMenu('切换账号槽')
         self.pool_menu.aboutToShow.connect(self.populate_pools)
         self.tray_accounts={}
         self.switch_from_tray=False
@@ -435,7 +435,7 @@ class Window(QWidget):
     def populate_pools(self):
         self.pool_menu.clear()
         data=self.home.data
-        for key,name in data.get('pools',{'default':'默认账号池'}).items():
+        for key,name in data.get('pools',{}).items():
             action=self.pool_menu.addAction(name.replace('&','&&'))
             action.setCheckable(True)
             action.setChecked(key==data.get('activePool','default'))

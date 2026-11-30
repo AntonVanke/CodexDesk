@@ -9,7 +9,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QFrame, QScrollArea, QProgressBar, QDialogButtonBox, QLineEdit, QSizePolicy,
-    QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView, QComboBox, QInputDialog,
+    QFormLayout, QMessageBox, QPlainTextEdit, QMenu, QScroller, QAbstractItemView,
 )
 
 VALIDATION = {'online':'在线有效', 'present':'本机有会话，待在线验证', 'login':'需要登录', 'unknown':'暂未验证'}
@@ -128,26 +128,16 @@ class Workbench(GlassBackdrop):
         left.setSpacing(10)
         head=QHBoxLayout()
         head.setContentsMargins(7,0,0,0)
-        head.addWidget(plain('账号','brand'),1)
+        head.addWidget(plain('账号槽','brand'),1)
         self.verify=QPushButton('验证账号')
         self.verify.setObjectName('quiet')
         self.verify.setToolTip('检查全部记录账号')
         self.verify.clicked.connect(lambda:self.action.emit('verify',None))
         head.addWidget(self.verify)
         left.addLayout(head)
-        pool_row=QHBoxLayout()
-        self.pool_picker=QComboBox()
-        self.pool_picker.setObjectName('poolPicker')
-        self.pool_picker.setAccessibleName('切换账号池')
-        self.pool_picker.setToolTip('在当前 Codex 工作区切换账号池')
-        self.pool_picker.activated.connect(self.choose_pool)
-        self.pool_picker.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
-        pool_row.addWidget(self.pool_picker,1)
-        self.add_pool=QPushButton('新建池')
-        self.add_pool.setToolTip('新建账号池')
-        self.add_pool.clicked.connect(self.create_pool)
-        pool_row.addWidget(self.add_pool)
-        left.addLayout(pool_row)
+        self.add_pool=QPushButton('新建账号槽')
+        self.add_pool.clicked.connect(lambda:self.action.emit('pool_create',None))
+        left.addWidget(self.add_pool)
         self.list=QListWidget()
         self.list.setFrameShape(QFrame.Shape.NoFrame)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -244,25 +234,10 @@ class Workbench(GlassBackdrop):
             self.selected=item.data(Qt.ItemDataRole.UserRole)
             self.details()
 
-    def create_pool(self):
-        name,ok=QInputDialog.getText(self,'新建账号池','账号池名称')
-        if ok and name.strip():self.action.emit('pool_create',name.strip())
-
-    def choose_pool(self,index):
-        key=self.pool_picker.itemData(index)
-        active=self.data.get('activePool','default')
-        self.pool_picker.setCurrentIndex(self.pool_picker.findData(active))
-        self.action.emit('pool_switch',key)
-
     def show_state(self,data):
         previous=self.data['active']
         previous_pool=self.data.get('activePool')
         self.data=data
-        pools=data.get('pools',{'default':'默认账号池'})
-        if list(pools.items())!=[(self.pool_picker.itemData(i),self.pool_picker.itemText(i)) for i in range(self.pool_picker.count())]:
-            self.pool_picker.clear()
-            for pid,name in pools.items():self.pool_picker.addItem(name,pid)
-        self.pool_picker.setCurrentIndex(self.pool_picker.findData(data.get('activePool','default')))
         if self.selected not in data['accounts'] or previous!=data['active'] or previous_pool!=data.get('activePool'):
             self.selected=data['active']
         signature=[(key,a['name'],a.get('plan'),main_window(a).get('remaining'),a['recorded'],
@@ -374,7 +349,6 @@ class Workbench(GlassBackdrop):
         self.record.setEnabled(not self.busy and bool(active) and not active.get('recorded'))
         self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
-        self.pool_picker.setEnabled(not self.busy and not pending)
         self.add_pool.setEnabled(not self.busy)
         self.cancel_handoff.setVisible(bool(pending))
         self.cancel_handoff.setEnabled(not self.busy)
@@ -396,8 +370,7 @@ class Workbench(GlassBackdrop):
         box.setContentsMargins(0,3,4,6)
         box.setSpacing(9)
         if not a:
-            pool_name=self.pool_picker.currentText()
-            box.addWidget(plain(f'在「{pool_name}」中登录 Codex。' if pool_name else '登录 Codex 后即可记录账号。','muted'))
+            box.addWidget(plain('登录 Codex 后即可记录账号。','muted'))
             login=QPushButton('打开 Codex')
             login.clicked.connect(lambda:self.action.emit('login',None))
             box.addWidget(login)

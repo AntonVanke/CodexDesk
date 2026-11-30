@@ -1,4 +1,4 @@
 {
-  "app": {"version": "2.4.3", "asset": "CodexDesk.exe", "macArmAsset": "CodexDesk-macOS-arm64.zip"},
+  "app": {"version": "2.4.4", "asset": "CodexDesk.exe", "macArmAsset": "CodexDesk-macOS-arm64.zip"},
   "firmware": {"version": "1.6.0", "asset": "codex_status.img"}
 }

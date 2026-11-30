@@ -86,7 +86,7 @@ class Workspace:
         self.root=Path(root)
         self.path=self.root/'workspace.json'
         self.state=json.loads(self.path.read_bytes()) if self.path.exists() else {'accounts':{},'jobs':[]}
-        self.pools=self.state.setdefault('pools',{'default':{'name':'默认账号池','members':[]}})
+        self.pools=self.state.setdefault('pools',{'default':{'name':'待登录','members':[]}})
         self.pool=self.state.get('activePool','default')
         self.shared=self.state.get('sharedDesktop',False)
         transition=self.state.get('poolTransition')
@@ -101,6 +101,17 @@ class Workspace:
             self.state.pop('poolTransition')
             self.save()
         self.removed=self.state.setdefault('removedAccounts',{})
+        for pid,slot in self.pools.items():
+            if 'loginAccount' in slot:continue
+            members=slot['members']
+            key=members[0] if len(members)==1 else None
+            profile=self.state['accounts'].get(key) or self.removed.get(key)
+            if members and not profile:
+                login=read_account(self.pool_home(pid))
+                if login:
+                    key=login['user_id']+'/'+login['id']
+                    profile=self.state['accounts'].get(key) or login
+            slot.update(loginAccount=key,name=(profile or {}).get('name') or (profile or {}).get('email') or '待登录')
         self.active=None
         self.sessions={}
         self.checked=False
@@ -139,18 +150,53 @@ class Workspace:
         home=self.pool_home(pool)
         return RPC(*args,home=home) if home else RPC(*args)
 
-    def create_pool(self,name,expected=None):
-        name=name.strip()
-        if not name or any(p['name']==name for p in self.pools.values()):raise ValueError('请输入未使用的账号池名称')
+    def create_pool(self,*,expected=None):
+        for pid,slot in self.pools.items():
+            if pid!=self.pool and slot.get('firstLogin') and not slot['members'] and slot.get('expected')==expected:
+                return pid
         key=str(uuid.uuid4())
         home=self.pool_home(key)
         home.mkdir(mode=0o700,parents=True)
         (home/'config.toml').write_text('cli_auth_credentials_store = "file"\n',encoding='utf8')
-        self.pools[key]={'name':name,'members':[],'firstLogin':True}
+        self.pools[key]={'name':'待登录','loginAccount':None,'members':[],'firstLogin':True}
         if expected:self.pools[key]['expected']=expected
         self.save()
         self.emit()
         return key
+
+    def update_slot(self,pid,active,sessions):
+        slot=self.pools[pid]
+        fields=dict(members=sorted(sessions),loginAccount=active,name=sessions[active]['name'] if active else '待登录')
+        if all(slot.get(k)==v for k,v in fields.items()):return False
+        slot.update(fields)
+        return True
+
+    async def add_slot(self):
+        pid=self.create_pool()
+        async with self.rpc(pool=pid) as client:
+            active,sessions=await identities(client)
+            if not active:
+                self.progress('在浏览器登录新账号')
+                await client.login(await client.call('account/login/start',{'type':'chatgpt'}))
+                active,sessions=await identities(client)
+            if not active:raise RuntimeError('账号槽尚未完成登录')
+            self.update_slot(pid,active,sessions)
+            self.pools[pid].pop('firstLogin',None)
+            accounts=self.state['accounts']
+            if active not in accounts:accounts[active]=self.removed.pop(active,{})
+            row=accounts[active]
+            row.update(sessions[active],validation={'state':'present','at':time.time()})
+            self.save()
+            self.emit()
+            try:
+                quota=await quota_details(client,sessions[active])
+                confirmed,_=await identities(client)
+            except (RPCError,ConnectionError,TimeoutError):
+                return
+            if confirmed==active:
+                row.update(quota,validation={'state':'online','at':quota['updated']})
+                self.save()
+                self.emit()
 
     def other_pool(self,key):
         return next((pid for pid,p in self.pools.items() if pid!=self.pool and key in p['members']),None)
@@ -202,9 +248,7 @@ class Workspace:
         changed=active!=self.active
         self.sessions=sessions
         pool=self.pools[self.pool]
-        members=sorted(sessions)
-        if pool['members']!=members:
-            pool['members']=members
+        if self.update_slot(self.pool,active,sessions):
             self.save()
         if active and pool.get('firstLogin') and (not pool.get('expected') or pool['expected']==active):
             pool.pop('firstLogin')
@@ -375,7 +419,7 @@ class Workspace:
         results={}
         async def inspect(client,pid):
             active,sessions=membership(await client.call('accountSession/list',{'refreshWorkspaceMetadata':True}))
-            self.pools[pid]['members']=sorted(sessions)
+            self.update_slot(pid,active,sessions)
             if pid==self.pool:
                 self.sessions=sessions
                 self.checked=True
@@ -539,16 +583,11 @@ class Workspace:
 
     async def login_pool(self,rpc,key):
         if key not in self.state['accounts']:raise ValueError('请选择已记录账号')
-        pool=next((pid for pid,p in self.pools.items() if p.get('expected')==key),None)
-        if pool is None:
-            row=self.state['accounts'][key]
-            name=row.get('email') or row['name']
-            while any(p['name']==name for p in self.pools.values()):name+=' · 登录'
-            pool=self.create_pool(name,key)
+        pool=self.create_pool(expected=key)
         await self.switch_pool(rpc,pool)
 
     async def switch_pool(self,rpc,target,expected=None):
-        if target not in self.pools:raise ValueError('账号池不存在')
+        if target not in self.pools:raise ValueError('账号槽不存在')
         if target==self.pool and self.pool_home() is None:
             source,profiles=await identities(rpc)
             if source:await self.load_current_window(profiles[source])
@@ -589,12 +628,12 @@ class Workspace:
             else:
                 legacy_threads={}
             job['target']=active
-            self.pools[target]['members']=sorted(sessions)
+            self.update_slot(target,active,sessions)
             previous=None
             if target_home:
                 login=read_account(target_home)
                 if not login or login['user_id']+'/'+login['id']!=active:
-                    raise RuntimeError('目标账号池没有可用于桌面的本机登录')
+                    raise RuntimeError('目标账号槽没有可用于桌面的本机登录')
                 # The shared desktop always keeps its original project, thread and Electron stores.
                 if (CODEX_HOME/'auth.json').is_file():
                     previous=old if source_home is None else 'default'
@@ -605,7 +644,7 @@ class Workspace:
                     copy_login(CODEX_HOME,self.saved_home(previous))
                 elif source_home is None and source:
                     raise RuntimeError('当前 Codex 登录保存在系统钥匙串中，请在 Codex 内切换账号')
-            self.progress('切换账号池')
+            self.progress('切换账号槽')
             transition['account']=active
             self.state['poolTransition']=transition
             self.save()

@@ -9,7 +9,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.4.3.0")]
+[assembly: AssemblyVersion("2.4.4.0")]
 
 internal static class Launcher
 {

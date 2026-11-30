@@ -154,7 +154,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         peer.call=partial(session_call,peer.call,peer)
         self.rpc.call=partial(session_call,self.rpc.call,self.rpc)
         desk=self.desk
-        pid=desk.create_pool('工作')
+        pid=desk.create_pool()
         home=desk.pool_home(pid)
         def api(*args,pool=None):
             path=(desk.pool_home(pool) or self.primary)/'auth.json'
@@ -179,6 +179,12 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         peer.call=call
         peer.login=login
         desk.rpc=api
+        desk.remove('B/B')
+        await desk.add_slot()
+        self.assertEqual(desk.pool,'default')
+        self.assertEqual(desk.view()['pools'][pid],'B')
+        self.assertTrue(desk.view()['accounts']['B/B']['recorded'])
+        self.assertEqual(lifecycle,[])
         await desk.switch_pool(self.rpc,pid)
         open_desktop.assert_awaited_with()
         self.assertEqual(desk.active,'B/B')
@@ -186,7 +192,11 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         await desk.refresh(peer)
         self.assertEqual(desk.active,'B/B')
         self.assertEqual(desk.pools[pid]['members'],['B/B'])
+        desk.pools[pid].pop('loginAccount')
+        desk.pools[pid]['name']='u'
+        desk.save()
         desk=self.reopen()
+        self.assertEqual(desk.view()['pools'][pid],'B')
         desk.rpc=api
         await desk.refresh(peer)
         await desk.switch(peer,'A/A')
