@@ -68,6 +68,9 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name);self.rpc=Accounts(self.root)
+        self.primary=self.root/'original'
+        self.primary.mkdir()
+        p=patch('workspace.CODEX_HOME',self.primary);p.start();self.addCleanup(p.stop)
         for name,mock in [('RPC',lambda _:self.rpc),('close_desktop',AsyncMock()),('open_desktop',AsyncMock())]:
             p=patch('workspace.'+name,mock);p.start();self.addCleanup(p.stop)
         self.desk=self.reopen()
@@ -100,7 +103,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         await self.desk.configure('B/B','','')
         await self.desk.switch(self.rpc,'B/B')
         self.assertEqual(self.rpc.turns,[])
-        self.assertEqual(self.rpc.projects['B'],[])
+        self.assertEqual([p['name'] for p in self.rpc.projects['B']],['工作目录'])
         self.assertEqual(self.desk.view()['jobs'],[])
         await self.desk.switch(self.rpc,'A/A')
         self.assertTrue(all(i['recipient']=='A/A' for i in self.desk.state['jobs'][0]['items']))
@@ -128,13 +131,30 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         desk=self.desk
         pid=desk.create_pool('工作')
         home=desk.pool_home(pid)
-        def api(*args,pool=None):return peer if (pool or desk.pool)==pid else self.rpc
+        def api(*args,pool=None):
+            path=(desk.pool_home(pool) or self.primary)/'auth.json'
+            return peer if (not path.exists() or path.read_text()=='B') else self.rpc
+        (self.primary/'auth.json').write_text('A')
+        def local(home=None):
+            path=(home or self.primary)/'auth.json'
+            if path.exists():
+                key=path.read_text()
+                return {'id':key,'user_id':key}
+        p=patch('workspace.read_account',local);p.start();self.addCleanup(p.stop)
+        previous=peer.call
+        async def call(method,params=None):
+            if method=='account/login/start':return {'loginId':'new','authUrl':'https://example.invalid'}
+            return await previous(method,params)
+        async def login(result):
+            peer.active='B'
+            (home/'auth.json').write_text('B')
+        peer.call=call
+        peer.login=login
         desk.rpc=api
         await desk.switch_pool(self.rpc,pid)
-        self.assertEqual(open_desktop.await_args.args,(home,))
-        self.assertIsNone(desk.active)
+        open_desktop.assert_awaited_with()
+        self.assertEqual(desk.active,'B/B')
         self.assertTrue(desk.view()['accounts']['A/A']['signed'])
-        peer.active='B'
         await desk.refresh(peer)
         self.assertEqual(desk.active,'B/B')
         self.assertEqual(desk.pools[pid]['members'],['B/B'])
@@ -143,12 +163,17 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         await desk.refresh(peer)
         await desk.switch(peer,'A/A')
         self.assertEqual(desk.pool,'default')
-        self.assertEqual(open_desktop.await_args.args,(None,))
+        open_desktop.assert_awaited_with()
         self.assertEqual(desk.active,'A/A')
         self.assertEqual(peer.active,'B')
         await desk.switch(self.rpc,'B/B')
         self.assertEqual(desk.pool,pid)
-        self.assertFalse(any(self.root.rglob('auth.json')))
+        self.assertEqual((self.primary/'auth.json').read_text(),'B')
+        desk.state['accounts']['B/B']['validation']={'state':'login','at':0}
+        await desk.verify(peer)
+        self.assertEqual([a['validation']['state'] for a in desk.view()['accounts'].values()],['online','online'])
+        import workspace
+        workspace.close_desktop.assert_not_awaited()
 
 
 if __name__=='__main__':unittest.main()

@@ -77,3 +77,6 @@ QFrame#quickPanel { background: @canvas@; border: 1px solid @line@; }
 QTableWidget { background: @canvas@; alternate-background-color: @group@; border: 0; }
 QHeaderView, QHeaderView::section { background: @group@; color: @muted@; border: none; padding: 6px; font-size: 12px; }
 QPushButton#suggestion, QLabel#suggestion { background: @tint@; color: @text@; border-radius: 9px; padding: 8px 12px; }
+QToolButton#captionButton, QToolButton#captionClose { background: transparent; color: @text@; border: 0; border-radius: 6px; font-size: 17px; }
+QToolButton#captionButton:hover { background: @hover@; }
+QToolButton#captionClose:hover { background: #c42b1c; color: white; }

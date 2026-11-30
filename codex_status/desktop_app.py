@@ -8,7 +8,7 @@ import time
 import re
 from datetime import datetime, timezone, timedelta
 
-from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl, QEvent
+from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -35,6 +35,7 @@ class Events(QObject):
     workspace = Signal(object)
     stage = Signal(str)
     working = Signal(bool)
+    reload_needed = Signal(bool)
     request = Signal(str,str,object)
     ready = Signal()
     connection = Signal(str, str)
@@ -96,12 +97,8 @@ def label(text, name=None):
 
 class Window(QWidget):
     def __init__(self, icon):
-        # A native owner keeps this normal resizable window out of the Windows taskbar.
-        owner=QWidget() if sys.platform=='win32' else None
-        if owner:owner.winId()
         flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowSystemMenuHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
-        super().__init__(owner,flags)
-        self.tray_owner=owner
+        super().__init__(None,flags)
         self.chrome=WindowChrome(self)
         if sys.platform=='win32':
             font=QApplication.font()
@@ -146,6 +143,7 @@ class Window(QWidget):
         self.events.workspace.connect(self.workspace_updated)
         self.events.stage.connect(self.operation_status)
         self.events.working.connect(self.operation_busy)
+        self.events.reload_needed.connect(self.reopen_workspace.setVisible)
         self.events.request.connect(self.native_request)
         self.home.action.connect(self.bridge.desk_action)
         self.activate_check.toggled.connect(lambda on:self.bridge.desk_action('auto_activate',on))
@@ -212,16 +210,34 @@ class Window(QWidget):
         self.check_button.clicked.connect(self.update_check.check)
         self.update_check.start()
 
-    def changeEvent(self,event):
-        super().changeEvent(event)
-        if sys.platform=='win32' and event.type()==QEvent.Type.WindowStateChange and self.isMinimized():
-            QTimer.singleShot(0,self.hide)
+    def nativeEvent(self,event_type,message):
+        if sys.platform=='win32':
+            from ctypes import wintypes
+            msg=wintypes.MSG.from_address(int(message))
+            if msg.message==0x84 and not self.isMaximized():
+                from ctypes import byref, c_short, windll
+                rect=wintypes.RECT()
+                windll.user32.GetWindowRect(wintypes.HWND(msg.hWnd),byref(rect))
+                x,y=c_short(msg.lParam).value,c_short(msg.lParam>>16).value
+                edge=round(6*self.devicePixelRatioF())
+                left,right=x<rect.left+edge,x>=rect.right-edge
+                top,bottom=y<rect.top+edge,y>=rect.bottom-edge
+                if top:return True,13 if left else 14 if right else 12
+                if bottom:return True,16 if left else 17 if right else 15
+                if left or right:return True,10 if left else 11
+        return super().nativeEvent(event_type,message)
 
     def build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
         layout.setSpacing(0)
         self.home=Workbench()
+        self.chrome.add_buttons(self.home.title_row)
+        self.reopen_workspace=QPushButton('重新打开原 Codex 工作区')
+        self.reopen_workspace.setToolTip('当前窗口尚未载入已选账号')
+        self.reopen_workspace.hide()
+        self.reopen_workspace.clicked.connect(lambda:self.bridge.desk_action('reload_desktop',self.home.data.get('active')))
+        self.home.notices.addWidget(self.reopen_workspace)
         self.home.name.installEventFilter(self.chrome)
         self.home.identity.installEventFilter(self.chrome)
         layout.addWidget(self.home,1)

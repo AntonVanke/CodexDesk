@@ -16,7 +16,7 @@ from codex_tasks import CodexTasks
 from account import CODEX_HOME
 from task_screen import TaskCarousel, pack_bitmap, render_model
 from workspace import Workspace
-from native_codex import open_desktop
+from native_codex import close_desktop, desktop_account_matches, open_desktop
 from version import version_tuple
 
 TASK_CHARACTERISTIC = 'cdc00003-7a2b-4f3d-9a10-145850000001'
@@ -62,6 +62,19 @@ class DesktopBridge:
         self.tasks=CodexTasks(self.desk.pool_home())
         self.desk.current_tasks=lambda profile:CodexTasks(self.desk.pool_home()).snapshot({'id':profile['workspace'],'user_id':profile['user']})['tasks']
         self.pending_requests={}
+        self.window_check=None
+
+    async def check_window_account(self,key):
+        for attempt in range(60):
+            await asyncio.sleep(.7 if attempt<10 else 5)
+            if self.desk.active!=key:return
+            if await asyncio.to_thread(desktop_account_matches,self.desk.live) is True:
+                self.events.reload_needed.emit(False)
+                self.events.stage.emit('账号切换完成')
+                return
+            if attempt==9:
+                self.events.reload_needed.emit(True)
+                self.events.stage.emit('Codex 窗口尚未确认切换')
 
     def server_request(self,rpc,message):
         token=uuid.uuid4().hex
@@ -90,9 +103,14 @@ class DesktopBridge:
                 elif action=='pool_create':
                     self.desk.create_pool(args)
                 elif action=='open':
-                    await open_desktop(self.desk.pool_home(),'codex://threads/'+str(uuid.UUID(args)))
+                    await open_desktop('codex://threads/'+str(uuid.UUID(args)))
+                elif action=='reload_desktop':
+                    if args!=self.desk.active:return
+                    if await asyncio.to_thread(desktop_account_matches,self.desk.live) is not True:
+                        await close_desktop()
+                    await open_desktop()
                 elif action=='login':
-                    await open_desktop(self.desk.pool_home())
+                    await open_desktop()
                 else:
                     async with self.desk.rpc() as rpc:
                         if action=='pool_switch':
@@ -116,12 +134,16 @@ class DesktopBridge:
                         else:
                             await self.desk.refresh(rpc,record=action=='record',expected=args)
                     self.publish_quota()
-                self.events.stage.emit({'projects':'项目清单已同步','switch':'账号切换完成','record':'当前账号已记录',
+                self.events.stage.emit({'projects':'项目清单已同步','switch':'正在确认 Codex 窗口','record':'当前账号已记录',
                                         'configure':'账号设置已保存','refresh':'账号清单已更新',
                                         'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成',
-                                        'switch_verify':'已切换并检查账号','pool_create':'账号池已创建',
-                                        'pool_switch':'账号池已切换','pool_login':'请在 Codex 中登录目标账号'}.get(action,''))
-                if action in ('pool_switch','pool_login','switch','switch_verify'):self.usage_wake.set()
+                                        'switch_verify':'正在确认 Codex 窗口','pool_create':'账号池已创建',
+                                        'pool_switch':'正在确认 Codex 窗口','pool_login':'正在确认 Codex 窗口'}.get(action,''))
+                if action in ('reload_desktop','pool_switch','pool_login','switch','switch_verify'):
+                    if self.window_check:self.window_check.cancel()
+                    self.events.reload_needed.emit(False)
+                    self.window_check=asyncio.create_task(self.check_window_account(self.desk.active))
+                    self.usage_wake.set()
             except Exception as error:
                 self.events.stage.emit(str(error))
             finally:
@@ -313,6 +335,8 @@ class DesktopBridge:
     async def collect_usage(self):
         self.desk.emit()
         self.usage_wake.set()
+        recheck=any(row.get('validation',{}).get('state')=='login' and 'rejected' not in row['validation']
+                    for row in self.desk.state['accounts'].values())
         next_detail=0
         while True:
             try:
@@ -328,6 +352,9 @@ class DesktopBridge:
                     detail=requested or time.monotonic()>=next_detail
                     async with self.desk.rpc() as rpc:
                         await self.desk.refresh(rpc,detail=detail)
+                        if recheck:
+                            recheck=False
+                            await self.desk.verify(rpc)
                     if detail:
                         next_detail=time.monotonic()+300
                         for w in (self.desk.live or {}).get('windows',[]):

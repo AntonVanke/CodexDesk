@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes '新增独立账号池。侧栏新建池后选择它，在重新打开的 Codex 中登录，双击账号或使用托盘、菜单栏切回。有可用额度的已记录账号优先，已登出的账号提示登录，待核对的额度可点击验证。修复需要浏览器授权时的账号切换。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '修复 Windows 工作台的原生标题栏与任务栏图标。切换账号时复用主工作区，保留本机项目和对话历史。修复跨池账号验证中断及误报需要登录。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'

@@ -139,7 +139,7 @@ class Workbench(GlassBackdrop):
         self.pool_picker=QComboBox()
         self.pool_picker.setObjectName('poolPicker')
         self.pool_picker.setAccessibleName('切换账号池')
-        self.pool_picker.setToolTip('选择账号池并重新打开 Codex')
+        self.pool_picker.setToolTip('在当前 Codex 工作区切换账号池')
         self.pool_picker.activated.connect(self.choose_pool)
         self.pool_picker.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
         pool_row.addWidget(self.pool_picker,1)
@@ -186,9 +186,9 @@ class Workbench(GlassBackdrop):
         menu.aboutToShow.connect(lambda:self.fill_account_menu(menu,self.selected))
         self.edit.setMenu(menu)
         self.name=ElidedLabel('账号工作台','title')
-        title_row=QHBoxLayout()
+        title_row=self.title_row=QHBoxLayout()
         title_row.addWidget(self.name,1)
-        title_row.setContentsMargins(12,0,8 if mac else 152,0)
+        title_row.setContentsMargins(12,0,8 if mac else 0,0)
         right.addLayout(title_row)
         self.identity=ElidedLabel('','muted')
         self.identity.setContentsMargins(12,0,0,0)
@@ -322,7 +322,7 @@ class Workbench(GlassBackdrop):
         current=key==self.data['active']
         if not current or self.data.get('pending')==key:
             text='继续切换' if self.data.get('pending')==key else '切换到此账号'
-            if account.get('signed') is False:text='切至独立池并登录'
+            if account.get('signed') is False:text='关联登录并切换'
             menu.addAction(text,lambda:self.switch_to(key)).setEnabled(self.can_switch(key))
         if not current and account.get('signed'):
             menu.addAction('切换并在线验证',lambda:self.switch_to(key,'switch_verify')).setEnabled(self.can_switch(key))
@@ -357,7 +357,7 @@ class Workbench(GlassBackdrop):
         self.name.set_full_text(a.get('name','账号工作台'))
         email=a.get('email') if a.get('email')!=a.get('name') else ''
         self.identity.set_full_text('   ·   '.join(x for x in (email,a.get('space'),
-            '当前账号' if current else '需要登录' if a.get('signed') is False else '') if x))
+            '当前账号' if current else VALIDATION['login'] if a.get('validation',{}).get('rejected') else '') if x))
         self.switch.setVisible(bool(a) and (not current or pending==self.selected))
         self.switch.setText('继续切换' if pending==self.selected else '切换账号')
         if a.get('signed') is False:self.switch.setText('切换并登录')

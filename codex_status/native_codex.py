@@ -9,8 +9,10 @@ import webbrowser
 import time
 from version import APP_VERSION
 import xml.etree.ElementTree as ET
-from functools import cache
+from functools import cache, lru_cache
 import psutil
+from account import CODEX_HOME
+import hashlib
 
 
 @cache
@@ -46,8 +48,7 @@ async def close_desktop(home=None):
     if sys.platform=='darwin':
         from AppKit import NSRunningApplication
         apps=NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid)
-        if len(apps)>1:
-            apps=[app for app in apps if belongs_to_pool(app.processIdentifier(),home)]
+        apps=[app for app in apps if belongs_to_pool(app.processIdentifier(),home)]
         for app in apps:
             if not app.terminate():
                 raise RuntimeError('Codex 未接受退出请求')
@@ -58,7 +59,7 @@ async def close_desktop(home=None):
     targets = [p.pid for p in psutil.process_iter(['exe', 'cmdline'])
                if p.info['exe'] and Path(p.info['exe']) == executable and
                not any(a.startswith('--type=') for a in (p.info['cmdline'] or []))]
-    if len(targets)>1:targets=[pid for pid in targets if belongs_to_pool(pid,home)]
+    targets=[pid for pid in targets if belongs_to_pool(pid,home)]
     for pid in targets:
         await asyncio.to_thread(close_process, pid)
 
@@ -135,30 +136,62 @@ def close_process(pid):
 
 
 def pool_environment(home):
-    return dict(os.environ,CODEX_HOME=str(home),CODEX_SQLITE_HOME=str(home),
-                CODEX_ELECTRON_USER_DATA_PATH=str(home.parent/'desktop'))
+    return dict(os.environ,CODEX_HOME=str(home),CODEX_SQLITE_HOME=str(home))
 
 
-async def open_desktop(home=None,url=None):
+@lru_cache(maxsize=1)
+def desktop_owner(path,mtime):
+    return json.loads(path.read_bytes()).get('electron-renderer-content-owner')
+
+
+def desktop_account_matches(profile):
+    if not profile:return None
+    path=CODEX_HOME/'.codex-global-state.json'
+    try:owner=desktop_owner(path,path.stat().st_mtime_ns)
+    except (OSError,ValueError):return None
+    if not owner:return None
+    identity=json.dumps([profile['user'],profile['workspace']],separators=(',',':'),ensure_ascii=False)
+    return owner==hashlib.sha256(identity.encode()).hexdigest()
+
+
+def focus_desktop(bundle,appid):
+    if sys.platform=='darwin':
+        from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
+        for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid):
+            if belongs_to_pool(app.processIdentifier(),None):
+                app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+                return True
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user=ctypes.windll.user32
+    pids={p.pid for p in psutil.process_iter(['exe','cmdline']) if p.info['exe'] and
+          Path(p.info['exe'])==bundle and not any(a.startswith('--type=') for a in p.info['cmdline'] or []) and
+          belongs_to_pool(p.pid,None)}
+    windows=[]
+    @ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+    def collect(hwnd,_):
+        pid=wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+        if pid.value in pids and user.IsWindowVisible(hwnd):
+            name=ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd,name,len(name))
+            if name.value=='Chrome_WidgetWin_1':windows.append(hwnd)
+        return True
+    user.EnumWindows(collect,0)
+    if not windows:return False
+    hwnd=wintypes.HWND(windows[0])
+    if user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
+    user.SetForegroundWindow(hwnd)
+    return True
+
+
+async def open_desktop(url=None):
     _, bundle, appid = await asyncio.to_thread(desktop_paths)
-    if home is not None:
-        env=pool_environment(home)
-        desktop=Path(env['CODEX_ELECTRON_USER_DATA_PATH'])
-        desktop.mkdir(mode=0o700,exist_ok=True)
-        profile_arg='--user-data-dir='+str(desktop)
-        if sys.platform=='darwin':
-            command=['/usr/bin/open','-n','-a',str(bundle)]
-            for key in ('CODEX_HOME','CODEX_SQLITE_HOME','CODEX_ELECTRON_USER_DATA_PATH'):
-                command+=['--env',key+'='+env[key]]
-            if url:command.append(url)
-            command+=['--args',profile_arg]
-            await asyncio.to_thread(subprocess.run,command,check=True)
-        else:
-            process=subprocess.Popen([str(bundle),profile_arg]+([url] if url else []),env=env,cwd=bundle.parent)
-            await asyncio.sleep(.4)
-            if process.poll() not in (None,0):raise RuntimeError(f'Codex 启动失败（{process.returncode}）')
-    elif url:
+    if url:
         open_url(url)
+    elif await asyncio.to_thread(focus_desktop,bundle,appid):
+        return
     elif sys.platform=='darwin':
         await asyncio.to_thread(subprocess.run,['/usr/bin/open','-a',str(bundle)],check=True)
     else:
