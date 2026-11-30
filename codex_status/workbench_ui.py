@@ -266,12 +266,12 @@ class Workbench(GlassBackdrop):
         if self.selected not in data['accounts'] or previous!=data['active'] or previous_pool!=data.get('activePool'):
             self.selected=data['active']
         signature=[(key,a['name'],a.get('plan'),main_window(a).get('remaining'),a['recorded'],
-                    key==data['active'],a.get('space'),a.get('validation',{}).get('state')) for key,a in data['accounts'].items()]
+                    self.account_badge(key),a.get('space'),a.get('validation',{}).get('state')) for key,a in data['accounts'].items()]
         if signature!=self.list_sig:
             self.list_sig=signature
             self.list.blockSignals(True)
             self.list.clear()
-            for key,name,plan,remaining,recorded,current,space,valid in signature:
+            for key,name,plan,remaining,recorded,badge,space,valid in signature:
                 tile=QWidget()
                 tile.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                 entry=QHBoxLayout(tile)
@@ -288,7 +288,7 @@ class Workbench(GlassBackdrop):
                 body.addWidget(ElidedLabel(name,'section'))
                 badges=QHBoxLayout()
                 badges.setSpacing(4)
-                if current:badges.addWidget(pill('当前','currentPill'))
+                if badge:badges.addWidget(pill(badge,'tempPill' if badge=='待载入' else 'currentPill'))
                 badges.addWidget(pill('已记录' if recorded else '临时','savedPill' if recorded else 'tempPill'))
                 badges.addStretch()
                 body.addLayout(badges)
@@ -305,11 +305,18 @@ class Workbench(GlassBackdrop):
             self.list.blockSignals(False)
         self.details()
 
+    def account_badge(self,key):
+        if not key:return ''
+        active=self.data['active']
+        if key==self.data.get('windowAccount',active):
+            return '当前' if key==active else '窗口当前'
+        return '待载入' if key==active else ''
+
     def can_switch(self,key):
         account=self.data['accounts'].get(key,{})
         pending=self.data.get('pending')
         return (not self.busy and bool(account) and account.get('signed') is not None
-                and pending in (None,key) and (key!=self.data['active'] or pending==key))
+                and pending in (None,key) and (self.account_badge(key)!='当前' or pending==key))
 
     def switch_to(self,key,action='switch'):
         if self.can_switch(key):
@@ -320,7 +327,7 @@ class Workbench(GlassBackdrop):
         account=self.data['accounts'].get(key)
         if not account:return
         current=key==self.data['active']
-        if not current or self.data.get('pending')==key:
+        if self.account_badge(key)!='当前' or self.data.get('pending')==key:
             text='继续切换' if self.data.get('pending')==key else '切换到此账号'
             if account.get('signed') is False:text='关联登录并切换'
             menu.addAction(text,lambda:self.switch_to(key)).setEnabled(self.can_switch(key))
@@ -353,13 +360,14 @@ class Workbench(GlassBackdrop):
     def details(self):
         a=self.data['accounts'].get(self.selected,{})
         current=bool(self.selected and self.selected==self.data['active'])
+        badge=self.account_badge(self.selected)
         pending=self.data.get('pending')
         self.name.set_full_text(a.get('name','账号工作台'))
         email=a.get('email') if a.get('email')!=a.get('name') else ''
         self.identity.set_full_text('   ·   '.join(x for x in (email,a.get('space'),
-            '当前账号' if current else VALIDATION['login'] if a.get('validation',{}).get('rejected') else '') if x))
-        self.switch.setVisible(bool(a) and (not current or pending==self.selected))
-        self.switch.setText('继续切换' if pending==self.selected else '切换账号')
+            '当前账号' if badge=='当前' else badge or (VALIDATION['login'] if a.get('validation',{}).get('rejected') else '')) if x))
+        self.switch.setVisible(bool(a) and (badge!='当前' or pending==self.selected))
+        self.switch.setText('继续切换' if pending and pending==self.selected else '重启并载入' if badge=='待载入' else '切换账号')
         if a.get('signed') is False:self.switch.setText('切换并登录')
         self.switch.setEnabled(self.can_switch(self.selected))
         active=self.data['accounts'].get(self.data['active'],{})

@@ -16,7 +16,7 @@ from codex_tasks import CodexTasks
 from account import CODEX_HOME
 from task_screen import TaskCarousel, pack_bitmap, render_model
 from workspace import Workspace
-from native_codex import close_desktop, desktop_account_matches, open_desktop
+from native_codex import close_desktop, open_desktop, window_confirms_account
 from version import version_tuple
 
 TASK_CHARACTERISTIC = 'cdc00003-7a2b-4f3d-9a10-145850000001'
@@ -68,7 +68,8 @@ class DesktopBridge:
         for attempt in range(60):
             await asyncio.sleep(.7 if attempt<10 else 5)
             if self.desk.active!=key:return
-            if await asyncio.to_thread(desktop_account_matches,self.desk.live) is True:
+            if await asyncio.to_thread(window_confirms_account,self.desk.live):
+                self.desk.emit()
                 self.events.reload_needed.emit(False)
                 self.events.stage.emit('账号切换完成')
                 return
@@ -94,6 +95,10 @@ class DesktopBridge:
         async with self.desk.lock:
             self.events.working.emit(True)
             try:
+                switching=action in ('reload_desktop','pool_switch','pool_login','switch','switch_verify')
+                if switching and self.window_check:
+                    self.window_check.cancel()
+                    self.events.reload_needed.emit(False)
                 if action=='configure':
                     await self.desk.configure(*args)
                 elif action=='auto_activate':
@@ -106,8 +111,7 @@ class DesktopBridge:
                     await open_desktop('codex://threads/'+str(uuid.UUID(args)))
                 elif action=='reload_desktop':
                     if args!=self.desk.active:return
-                    if await asyncio.to_thread(desktop_account_matches,self.desk.live) is not True:
-                        await close_desktop()
+                    await close_desktop()
                     await open_desktop()
                 elif action=='login':
                     await open_desktop()
@@ -139,8 +143,7 @@ class DesktopBridge:
                                         'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成',
                                         'switch_verify':'正在确认 Codex 窗口','pool_create':'账号池已创建',
                                         'pool_switch':'正在确认 Codex 窗口','pool_login':'正在确认 Codex 窗口'}.get(action,''))
-                if action in ('reload_desktop','pool_switch','pool_login','switch','switch_verify'):
-                    if self.window_check:self.window_check.cancel()
+                if switching:
                     self.events.reload_needed.emit(False)
                     self.window_check=asyncio.create_task(self.check_window_account(self.desk.active))
                     self.usage_wake.set()

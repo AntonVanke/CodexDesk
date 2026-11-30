@@ -1,5 +1,6 @@
 import asyncio
 import copy
+from contextlib import asynccontextmanager
 from datetime import date
 import hashlib
 import json
@@ -10,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from native_codex import RPC, RPCError, close_desktop, open_desktop
+from native_codex import RPC, RPCError, close_desktop, desktop_account_matches, open_desktop
 from account import CODEX_HOME, read_account
 from quota_policy import reset_snapshot, reset_detected
 
@@ -92,9 +93,11 @@ class Workspace:
         if transition:
             login=read_account()
             actual=(login['user_id']+'/'+login['id']) if login else None
-            if actual==transition['account']:
+            if actual and actual==transition['account']:
                 self.pool=self.state['activePool']=transition['target']
                 self.shared=self.state['sharedDesktop']=True
+                handoff=transition.get('handoff')
+                if handoff and handoff['items']:self.state['jobs'].append(handoff)
             self.state.pop('poolTransition')
             self.save()
         self.removed=self.state.setdefault('removedAccounts',{})
@@ -170,7 +173,8 @@ class Workspace:
         for key,row in accounts.items():
             event=self.state.get('quotaCycles',{}).get(key,{}).get('event')
             if event:row['resetActivation']={'status':event['status'],'at':event['at']}
-        return {'active':self.active,'accounts':accounts,'jobs':jobs,'activePool':self.pool,
+        window_account=next((key for key,row in accounts.items() if desktop_account_matches(row)),None)
+        return {'active':self.active,'windowAccount':window_account,'accounts':accounts,'jobs':jobs,'activePool':self.pool,
                 'pools':{k:p['name'] for k,p in self.pools.items()},'autoActivate':self.state.get('autoActivate',True),
                 'pending':next((j['target'] for j in self.state['jobs'] if not j.get('finished')),None)}
 
@@ -453,6 +457,23 @@ class Workspace:
                 status='saved',messageId=str(uuid.uuid4())))
         return items
 
+    @asynccontextmanager
+    async def restarting_desktop(self,legacy_home=None):
+        self.progress('正在退出 Codex')
+        if legacy_home is not None:await close_desktop(legacy_home)
+        await close_desktop()
+        try:
+            yield
+        finally:
+            self.progress('正在重新打开 Codex')
+            await open_desktop()
+
+    async def load_current_window(self,profile):
+        if desktop_account_matches(profile) is True:
+            await open_desktop()
+        else:
+            async with self.restarting_desktop():pass
+
     async def switch(self,rpc,key):
         pending=next((j for j in self.state['jobs'] if not j.get('finished')),None)
         source,profiles=await identities(rpc)
@@ -467,7 +488,9 @@ class Workspace:
                 raise RuntimeError('请先完成上次账号切换')
             job=pending
         else:
-            if key==source:return
+            if key==source:
+                await self.load_current_window(profiles[key])
+                return
             if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
             self.progress('保存对话')
             await self.refresh(rpc,detail=False)
@@ -476,18 +499,18 @@ class Workspace:
             job['sourcePool']=job['targetPool']=self.pool
             self.state['jobs'].append(job)
             self.save()
-        if source!=key:
-            self.progress('切换账号')
+        if source!=key or job['phase']!='opened':
             await self.stop_runner()
-            result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
-                                   accountId=profiles[key]['workspace'],allowBrowserLogin=True))
-            if 'authUrl' in result:await rpc.login(result)
-            if (await identities(rpc))[0]!=key:
-                raise RuntimeError('Codex 未切换到目标账号')
-            job['phase']='switched'
-            self.save()
-        if job['phase']!='opened':
-            await open_desktop()
+            async with self.restarting_desktop():
+                if source!=key:
+                    self.progress('切换账号')
+                    result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
+                                           accountId=profiles[key]['workspace'],allowBrowserLogin=True))
+                    if 'authUrl' in result:await rpc.login(result)
+                    if (await identities(rpc))[0]!=key:
+                        raise RuntimeError('Codex 未切换到目标账号')
+                    job['phase']='switched'
+                    self.save()
         job['phase']='opened'
         self.save()
         self.progress('恢复对话')
@@ -527,14 +550,28 @@ class Workspace:
     async def switch_pool(self,rpc,target,expected=None):
         if target not in self.pools:raise ValueError('账号池不存在')
         if target==self.pool and self.pool_home() is None:
-            await open_desktop()
+            source,profiles=await identities(rpc)
+            if source:await self.load_current_window(profiles[source])
+            else:await open_desktop()
             return
         if any(not j.get('finished') for j in self.state['jobs']):raise RuntimeError('请先完成或结束当前账号交接')
         old=self.pool
         expected=expected or self.pools[target].get('expected')
         source_home=self.pool_home()
         target_home=self.pool_home(target)
-        async with self.rpc(pool=target) as next_rpc:
+        source,_=await identities(rpc)
+        items=[]
+        if source and (old!=target or (expected and source!=expected)):
+            await self.refresh(rpc,record=True,detail=False,expected=source)
+            self.progress('保存对话')
+            items=await self.capture(rpc,source)
+        job=dict(source=source,target=expected,sourcePool=old,targetPool=target,items=items,phase='saved',finished=True)
+        transition={'target':target,'account':None,'handoff':job}
+        if items:
+            self.state['poolTransition']=transition
+            self.save()
+        await self.stop_runner()
+        async with self.restarting_desktop(source_home), self.rpc(pool=target) as next_rpc:
             active,sessions=await identities(next_rpc)
             if not active or (expected and expected not in sessions):
                 self.progress('在浏览器登录目标账号')
@@ -551,12 +588,7 @@ class Workspace:
                 legacy_threads=await self.owned_threads(next_rpc)
             else:
                 legacy_threads={}
-            source,_=await identities(rpc)
-            items=[]
-            if source and old!=target:
-                await self.refresh(rpc,record=True,detail=False,expected=source)
-                self.progress('保存对话')
-                items=await self.capture(rpc,source)
+            job['target']=active
             self.pools[target]['members']=sorted(sessions)
             previous=None
             if target_home:
@@ -573,29 +605,25 @@ class Workspace:
                     copy_login(CODEX_HOME,self.saved_home(previous))
                 elif source_home is None and source:
                     raise RuntimeError('当前 Codex 登录保存在系统钥匙串中，请在 Codex 内切换账号')
-            await self.stop_runner()
             self.progress('切换账号池')
-            if source_home is not None:
-                await close_desktop(source_home)
-            job=dict(source=source,target=active,sourcePool=old,targetPool=target,items=items,phase='saved',finished=True)
-            if items:self.state['jobs'].append(job)
-            self.state['poolTransition']={'target':target,'account':active}
+            transition['account']=active
+            self.state['poolTransition']=transition
             self.save()
-            if target_home:copy_login(target_home,CODEX_HOME)
             was_shared=self.shared
-            self.pool,self.shared=target,True
             try:
+                if target_home:copy_login(target_home,CODEX_HOME)
+                self.pool,self.shared=target,True
                 async with self.rpc() as check:
                     if (await identities(check))[0]!=active:raise RuntimeError('Codex 主工作区尚未载入目标登录')
             except BaseException:
                 self.pool,self.shared=old,was_shared
                 if previous is not None:copy_login(self.saved_home(previous),CODEX_HOME)
-                if items:self.state['jobs'].remove(job)
                 self.state.pop('poolTransition')
                 self.save()
                 raise
             self.state.update(activePool=target,sharedDesktop=True)
             self.state.pop('poolTransition')
+            if items:self.state['jobs'].append(job)
             self.active=self.live=None
             self.sessions={}
             self.checked=False
@@ -609,7 +637,6 @@ class Workspace:
                         await desktop.call('thread/resume',{'threadId':tid,'path':path})
             self.pools[target]['historyImported']=True
             await self.refresh(desktop,record=True,expected=active)
-            await open_desktop()
             await self.restore_items(desktop,active,job)
             job['phase']='done'
             self.save()

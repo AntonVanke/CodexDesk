@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes 'Windows 工作台从创建时即使用无边框窗口。并发启动和不同路径的副本共用一个工作台，手动打开唤回已有窗口，后台启动保持静默。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '手动切换账号或账号池时，先保存对话交接并退出 Codex，再切换登录、重新打开原工作区。工作台区分窗口当前账号与待载入的本机登录。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'

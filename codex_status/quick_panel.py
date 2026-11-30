@@ -80,7 +80,7 @@ class QuickPanel(QFrame):
             window=min(codex_windows(a),key=lambda w:w['remaining'],default={})
             rows.append((key,a.get('email') or a['name'],a.get('space',''),limits(a),window.get('reset'),
                          a.get('available'),a.get('updated'),a.get('signed'),home.can_switch(key)))
-        sig=(rows,active,data.get('pending'))
+        sig=(rows,active,data.get('windowAccount'),data.get('pending'))
         if self.signature==sig:return
         self.signature=sig
         self.count.setText(f'{len(rows)} 个账号' if rows else '在 Codex 登录后可记录账号')
@@ -109,7 +109,7 @@ class QuickPanel(QFrame):
                 meter.setToolTip('最近读取 '+stamp(updated))
                 self.table.setCellWidget(i,1,meter)
             else:self.table.removeCellWidget(i,1)
-            text=('继续切换' if key==data.get('pending') else '当前' if key==active else
+            text=('继续切换' if key==data.get('pending') else '重启并载入' if home.account_badge(key)=='待载入' else '当前' if key==active else
                   '登录' if signed is False else '切换')
             container=QWidget()
             actions=QHBoxLayout(container)

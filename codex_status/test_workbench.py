@@ -108,6 +108,31 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         await self.desk.switch(self.rpc,'A/A')
         self.assertTrue(all(i['recipient']=='A/A' for i in self.desk.state['jobs'][0]['items']))
 
+    async def test_restart_brackets_switch_and_reopens_after_failure(self):
+        import workspace
+        lifecycle=[]
+        workspace.close_desktop.side_effect=lambda:lifecycle.append(('close',self.rpc.active))
+        workspace.open_desktop.side_effect=lambda:lifecycle.append(('open',self.rpc.active))
+        await self.desk.switch(self.rpc,'B/B')
+        self.assertEqual(lifecycle,[('close','A'),('open','B')])
+        original=self.rpc.call
+        async def fail_switch(method,params=None):
+            if method=='accountSession/switch':raise ConnectionError('offline')
+            return await original(method,params)
+        self.rpc.call=fail_switch
+        with self.assertRaises(ConnectionError):await self.desk.switch(self.rpc,'A/A')
+        self.assertEqual(lifecycle[-2:],[('close','B'),('open','B')])
+
+    async def test_selected_login_restarts_only_on_request(self):
+        import workspace
+        with patch('workspace.desktop_account_matches',side_effect=lambda row:row is not None and row['user']=='B'):
+            await self.desk.refresh(self.rpc)
+            self.assertEqual(self.desk.view()['windowAccount'],'B/B')
+            workspace.close_desktop.assert_not_awaited()
+            await self.desk.switch(self.rpc,'A/A')
+        workspace.close_desktop.assert_awaited_once_with()
+        workspace.open_desktop.assert_awaited_once_with()
+
     async def test_invalid_session_never_closes_desktop(self):
         import workspace
         with self.assertRaisesRegex(RuntimeError,'登录'):await self.desk.switch(self.rpc,'expired')
@@ -115,7 +140,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rpc.active,'A')
 
     async def test_empty_pool_login_and_return_after_restart(self):
-        from workspace import open_desktop
+        from workspace import close_desktop, open_desktop
         peer=Accounts(self.root)
         peer.active=None
         async def session_call(original,client,method,params=None):
@@ -135,6 +160,9 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
             path=(desk.pool_home(pool) or self.primary)/'auth.json'
             return peer if (not path.exists() or path.read_text()=='B') else self.rpc
         (self.primary/'auth.json').write_text('A')
+        lifecycle=[]
+        close_desktop.side_effect=lambda:lifecycle.append(('close',(self.primary/'auth.json').read_text()))
+        open_desktop.side_effect=lambda:lifecycle.append(('open',(self.primary/'auth.json').read_text()))
         def local(home=None):
             path=(home or self.primary)/'auth.json'
             if path.exists():
@@ -172,8 +200,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         desk.state['accounts']['B/B']['validation']={'state':'login','at':0}
         await desk.verify(peer)
         self.assertEqual([a['validation']['state'] for a in desk.view()['accounts'].values()],['online','online'])
-        import workspace
-        workspace.close_desktop.assert_not_awaited()
+        self.assertEqual(lifecycle,[('close','A'),('open','B'),('close','B'),('open','A'),('close','A'),('open','B')])
 
 
 if __name__=='__main__':unittest.main()

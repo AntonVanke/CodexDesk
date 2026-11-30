@@ -145,7 +145,7 @@ def desktop_owner(path,mtime):
 
 
 def desktop_account_matches(profile):
-    if not profile:return None
+    if not profile or not profile.get('user') or not profile.get('workspace'):return None
     path=CODEX_HOME/'.codex-global-state.json'
     try:owner=desktop_owner(path,path.stat().st_mtime_ns)
     except (OSError,ValueError):return None
@@ -154,13 +154,13 @@ def desktop_account_matches(profile):
     return owner==hashlib.sha256(identity.encode()).hexdigest()
 
 
-def focus_desktop(bundle,appid):
+def desktop_window(bundle,appid,activate=False):
     if sys.platform=='darwin':
         from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
         for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid):
             if belongs_to_pool(app.processIdentifier(),None):
-                app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-                return True
+                if activate:app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+                return bool(app.isFinishedLaunching())
         return False
     import ctypes
     from ctypes import wintypes
@@ -180,6 +180,7 @@ def focus_desktop(bundle,appid):
         return True
     user.EnumWindows(collect,0)
     if not windows:return False
+    if not activate:return True
     hwnd=wintypes.HWND(windows[0])
     if user.IsIconic(hwnd):user.ShowWindowAsync(hwnd,9)
     user.SetForegroundWindow(hwnd)
@@ -190,12 +191,18 @@ async def open_desktop(url=None):
     _, bundle, appid = await asyncio.to_thread(desktop_paths)
     if url:
         open_url(url)
-    elif await asyncio.to_thread(focus_desktop,bundle,appid):
+    elif await asyncio.to_thread(desktop_window,bundle,appid,True):
         return
     elif sys.platform=='darwin':
         await asyncio.to_thread(subprocess.run,['/usr/bin/open','-a',str(bundle)],check=True)
     else:
         os.startfile('shell:AppsFolder\\'+appid)
+
+
+def window_confirms_account(profile):
+    if desktop_account_matches(profile) is not True:return False
+    _,bundle,appid=desktop_paths()
+    return desktop_window(bundle,appid)
 
 
 def open_url(url):

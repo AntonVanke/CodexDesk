@@ -464,10 +464,11 @@ class Window(QWidget):
                 action.setEnabled(False)
                 continue
             account=accounts[key]
-            current=key==data['active']
+            current=key==data.get('windowAccount',data['active'])
             identity=account.get('email') or account['name']
             parts=[identity,account.get('space')]
             if data.get('pending')==key:parts.append('继续切换')
+            elif self.home.account_badge(key)=='待载入':parts.append('重启并载入')
             elif account.get('signed') is False:parts.append('需要登录')
             action.setText(' · '.join(filter(None,parts)).replace('&','&&'))
             action.setChecked(current)
@@ -485,7 +486,7 @@ class Window(QWidget):
         if self.quick.isVisible():self.quick.update_accounts(self.home,self.suggestion)
         if not busy and self.switch_from_tray:
             self.switch_from_tray=False
-            if self.status.text()!='账号切换完成':
+            if self.status.text() not in ('账号切换完成','正在确认 Codex 窗口'):
                 self.restore()
 
     def operation_status(self,text):
