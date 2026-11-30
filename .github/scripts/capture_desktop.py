@@ -158,7 +158,7 @@ if sys.platform=='darwin':
     modal('screen-style',window.edit_screen_style)
     firmware=window.upgrade_button.menu()
     firmware.popup(window.upgrade_button.mapToGlobal(QPoint(0,window.upgrade_button.height())))
-    shot('firmware-menu',window.preferences)
+    shot('firmware-menu',firmware)
     firmware.close()
 window.preferences.close()
 
