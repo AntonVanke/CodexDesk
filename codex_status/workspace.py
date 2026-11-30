@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from native_codex import RPC, RPCError, account_owner_id, close_desktop, desktop_account_matches, desktop_owner, open_desktop, open_thread, preferred_thread
+from native_codex import RPC, RPCError, account_owner_id, close_desktop, desktop_account_matches, desktop_owner, open_desktop, preferred_thread
 from account import CODEX_HOME, read_account
 from quota_policy import reset_snapshot, reset_detected
 
@@ -114,6 +114,7 @@ class Workspace:
             slot.update(loginAccount=key,name=(profile or {}).get('name') or (profile or {}).get('email') or '待登录')
         self.active=None
         self.sessions={}
+        self.focus_thread=None
         self.checked=False
         self.live=None
         self.notify=notify
@@ -526,7 +527,7 @@ class Workspace:
                 visible=await rpc.call('thread/list',{'includedThreadIds':choices,'currentAccountOnly':True})
                 allowed={t['id'] for t in visible['data']}
                 tid=next((t for t in choices if t in allowed),None)
-        if tid:await open_thread(tid)
+        self.focus_thread=(key,tid) if tid else None
 
     @asynccontextmanager
     async def restarting_desktop(self,legacy_home=None):

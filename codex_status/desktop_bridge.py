@@ -72,6 +72,14 @@ class DesktopBridge:
             if await asyncio.to_thread(window_confirms_account,self.desk.live):
                 self.desk.emit()
                 self.events.reload_needed.emit(False)
+                focus=self.desk.focus_thread
+                if focus and focus[0]==key:
+                    try:
+                        await open_thread(focus[1])
+                    except (OSError,RuntimeError,ValueError) as error:
+                        self.events.stage.emit(f'已切换账号，打开对话失败：{error}')
+                        return
+                    self.desk.focus_thread=None
                 self.events.stage.emit('账号切换完成')
                 return
             if attempt==9:
@@ -114,6 +122,7 @@ class DesktopBridge:
             self.events.working.emit(True)
             try:
                 switching=action in ('reload_desktop','pool_switch','pool_login','switch','switch_verify')
+                if switching and action!='reload_desktop':self.desk.focus_thread=None
                 if switching and self.window_check:
                     self.window_check.cancel()
                     self.events.reload_needed.emit(False)

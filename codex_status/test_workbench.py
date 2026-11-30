@@ -76,7 +76,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         self.primary.mkdir()
         p=patch('workspace.CODEX_HOME',self.primary);p.start();self.addCleanup(p.stop)
         for name,mock in [('RPC',lambda _:self.rpc),('close_desktop',AsyncMock()),('open_desktop',AsyncMock()),
-                          ('open_thread',AsyncMock()),('preferred_thread',lambda profile,owned,items:next(iter(owned),None))]:
+                          ('preferred_thread',lambda profile,owned,items:next(iter(owned),None))]:
             p=patch('workspace.'+name,mock);p.start();self.addCleanup(p.stop)
         self.desk=self.reopen()
         for name in ('B','A'):
@@ -114,17 +114,24 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(i['recipient']=='A/A' for i in self.desk.state['jobs'][0]['items']))
 
     async def test_ungrouped_switch_resumes_and_focuses_corresponding_chat(self):
-        from workspace import open_thread
+        from desktop_bridge import DesktopBridge
         for key in ('A/A','B/B'):await self.desk.configure(key,'','')
         await self.desk.switch(self.rpc,'B/B')
         job=self.desk.state['jobs'][0]
         run,approval=job['items']
         self.assertEqual((run['status'],approval['status']),('resumed','waiting'))
         self.assertEqual(self.desk.view()['jobs'][0]['source'],'A/A')
-        open_thread.assert_awaited_once_with(run['target'])
+        bridge=DesktopBridge.__new__(DesktopBridge)
+        bridge.desk=self.desk
+        bridge.events=Mock()
+        with patch('desktop_bridge.window_confirms_account',side_effect=[False,True]) as confirms, \
+                patch('desktop_bridge.open_thread',new_callable=AsyncMock) as opened, patch('desktop_bridge.asyncio.sleep',new_callable=AsyncMock):
+            await bridge.check_window_account('B/B')
+            self.assertEqual(confirms.call_count,2)
+            opened.assert_awaited_once_with(run['target'])
         self.rpc.threads['B'][run['target']]['status']={'type':'active'}
         await self.desk.switch(self.rpc,'A/A')
-        open_thread.assert_awaited_with('running')
+        self.assertEqual(self.desk.focus_thread,('A/A','running'))
         self.assertEqual(self.rpc.turns[0][0],run['target'])
 
     async def test_restart_brackets_switch_and_reopens_after_failure(self):
