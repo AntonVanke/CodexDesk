@@ -109,7 +109,7 @@ class QuickPanel(QFrame):
                 meter.setToolTip('最近读取 '+stamp(updated))
                 self.table.setCellWidget(i,1,meter)
             else:self.table.removeCellWidget(i,1)
-            text=('继续切换' if key==data.get('pending') else '重启并载入' if home.account_badge(key)=='待载入' else '当前' if key==active else
+            text=('继续切换' if key==data.get('pending') else '重启并载入' if home.account_badge(key)=='待载入' else home.account_badge(key) if key==active else
                   '登录' if signed is False else '切换')
             container=QWidget()
             actions=QHBoxLayout(container)

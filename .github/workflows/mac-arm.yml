@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes '侧栏改为账号槽。点「新建账号槽」直接进入浏览器登录，登录后自动用账号显示名或邮箱命名。已有账号槽沿用原登录记录，双击账号可切换。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '修复账号切换成功后仍显示「待载入」的问题。「登录新账号」支持复制登录链接到本机其他浏览器，也可打开默认浏览器。登录成功只添加账号，手动切换时才重启 Codex。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'

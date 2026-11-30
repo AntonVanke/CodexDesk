@@ -1,9 +1,12 @@
 """Exercise the account boundaries and switch journal without closing a user's desktop."""
 import copy
+import json
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
+from contextlib import closing
 
 from workspace import Workspace
 
@@ -125,11 +128,29 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_login_restarts_only_on_request(self):
         import workspace
-        with patch('workspace.desktop_account_matches',side_effect=lambda row:row is not None and row['user']=='B'):
+        from native_codex import account_owner_id
+        owner_a=account_owner_id({'user':'A','workspace':'A'})
+        owner_b=account_owner_id({'user':'B','workspace':'B'})
+        field='electron-renderer-content-owner'
+        (self.primary/'.codex-global-state.json').write_text(json.dumps({field:owner_b}))
+        with patch('native_codex.CODEX_HOME',self.primary):
             await self.desk.refresh(self.rpc)
             self.assertEqual(self.desk.view()['windowAccount'],'B/B')
             workspace.close_desktop.assert_not_awaited()
             await self.desk.switch(self.rpc,'A/A')
+            with closing(sqlite3.connect(self.primary/'.codex-global-state.sqlite')) as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute('CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))')
+                db.execute('INSERT INTO settings VALUES (?,?,?)',('global',field,json.dumps(owner_b)))
+                db.commit()
+                self.assertEqual(self.desk.view()['windowAccount'],'B/B')
+                db.execute("UPDATE settings SET value=? WHERE scope='global' AND key=?",(json.dumps(owner_a),field))
+                db.commit()
+                self.assertEqual(self.desk.view()['windowAccount'],'A/A')
+                self.assertTrue(workspace.desktop_account_matches(self.desk.live))
+                db.execute('DELETE FROM settings')
+                db.commit()
+                self.assertIsNone(self.desk.view()['windowAccount'])
         workspace.close_desktop.assert_awaited_once_with()
         workspace.open_desktop.assert_awaited_once_with()
 
@@ -173,14 +194,23 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         async def call(method,params=None):
             if method=='account/login/start':return {'loginId':'new','authUrl':'https://example.invalid'}
             return await previous(method,params)
-        async def login(result):
+        async def login(result,show_link):
+            from native_codex import RPC
+            auth=RPC()
+            auth.logins[result['loginId']]={'success':True}
+            await auth.login(result,show_link)
             peer.active='B'
             (home/'auth.json').write_text('B')
         peer.call=call
         peer.login=login
         desk.rpc=api
         desk.remove('B/B')
-        await desk.add_slot()
+        links=[]
+        with patch('native_codex.webbrowser.open') as browser:
+            await desk.add_slot(links.append)
+        self.assertEqual(links,['https://example.invalid',''])
+        browser.assert_not_called()
+        self.assertEqual((self.primary/'auth.json').read_text(),'A')
         self.assertEqual(desk.pool,'default')
         self.assertEqual(desk.view()['pools'][pid],'B')
         self.assertTrue(desk.view()['accounts']['B/B']['recorded'])

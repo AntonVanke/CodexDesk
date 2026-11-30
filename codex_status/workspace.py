@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from native_codex import RPC, RPCError, close_desktop, desktop_account_matches, open_desktop
+from native_codex import RPC, RPCError, account_owner_id, close_desktop, desktop_account_matches, desktop_owner, open_desktop
 from account import CODEX_HOME, read_account
 from quota_policy import reset_snapshot, reset_detected
 
@@ -171,13 +171,17 @@ class Workspace:
         slot.update(fields)
         return True
 
-    async def add_slot(self):
+    async def add_slot(self,show_link):
         pid=self.create_pool()
         async with self.rpc(pool=pid) as client:
             active,sessions=await identities(client)
             if not active:
-                self.progress('在浏览器登录新账号')
-                await client.login(await client.call('account/login/start',{'type':'chatgpt'}))
+                self.progress('等待浏览器登录')
+                result=await client.call('account/login/start',{'type':'chatgpt'})
+                try:
+                    await client.login(result,show_link)
+                finally:
+                    show_link('')
                 active,sessions=await identities(client)
             if not active:raise RuntimeError('账号槽尚未完成登录')
             self.update_slot(pid,active,sessions)
@@ -219,7 +223,8 @@ class Workspace:
         for key,row in accounts.items():
             event=self.state.get('quotaCycles',{}).get(key,{}).get('event')
             if event:row['resetActivation']={'status':event['status'],'at':event['at']}
-        window_account=next((key for key,row in accounts.items() if desktop_account_matches(row)),None)
+        owner=desktop_owner()
+        window_account=next((key for key,row in accounts.items() if account_owner_id(row)==owner),None) if owner else None
         return {'active':self.active,'windowAccount':window_account,'accounts':accounts,'jobs':jobs,'activePool':self.pool,
                 'pools':{k:p['name'] for k,p in self.pools.items()},'autoActivate':self.state.get('autoActivate',True),
                 'pending':next((j['target'] for j in self.state['jobs'] if not j.get('finished')),None)}

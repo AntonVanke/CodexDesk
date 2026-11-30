@@ -106,7 +106,7 @@ class DesktopBridge:
                 elif action=='remove':
                     self.desk.remove(args)
                 elif action=='pool_create':
-                    await self.desk.add_slot()
+                    await self.desk.add_slot(self.events.login_link.emit)
                 elif action=='open':
                     await open_desktop('codex://threads/'+str(uuid.UUID(args)))
                 elif action=='reload_desktop':

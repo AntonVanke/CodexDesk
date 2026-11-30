@@ -35,6 +35,7 @@ class Events(QObject):
     stage = Signal(str)
     working = Signal(bool)
     reload_needed = Signal(bool)
+    login_link = Signal(str)
     request = Signal(str,str,object)
     ready = Signal()
     connection = Signal(str, str)
@@ -144,6 +145,7 @@ class Window(QWidget):
         self.events.stage.connect(self.operation_status)
         self.events.working.connect(self.operation_busy)
         self.events.reload_needed.connect(self.reopen_workspace.setVisible)
+        self.events.login_link.connect(self.home.show_login_link)
         self.events.request.connect(self.native_request)
         self.home.action.connect(self.bridge.desk_action)
         self.activate_check.toggled.connect(lambda on:self.bridge.desk_action('auto_activate',on))
@@ -387,6 +389,9 @@ class Window(QWidget):
 
     def workspace_updated(self,data):
         self.home.show_state(data)
+        if data['active'] and data['active']==data.get('windowAccount') and not self.reopen_workspace.isHidden():
+            self.reopen_workspace.hide()
+            if self.status.text()=='Codex 窗口尚未确认切换':self.operation_status('')
         self.activate_check.blockSignals(True)
         self.activate_check.setChecked(data.get('autoActivate',True))
         self.activate_check.blockSignals(False)

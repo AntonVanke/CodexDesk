@@ -5,11 +5,13 @@ from pathlib import Path
 import subprocess
 import sys
 import plistlib
+import sqlite3
 import webbrowser
 import time
 from version import APP_VERSION
 import xml.etree.ElementTree as ET
 from functools import cache, lru_cache
+from contextlib import closing
 import psutil
 from account import CODEX_HOME
 import hashlib
@@ -140,18 +142,33 @@ def pool_environment(home):
 
 
 @lru_cache(maxsize=1)
-def desktop_owner(path,mtime):
+def legacy_desktop_owner(path,mtime):
     return json.loads(path.read_bytes()).get('electron-renderer-content-owner')
 
 
-def desktop_account_matches(profile):
+def desktop_owner():
+    database=CODEX_HOME/'.codex-global-state.sqlite'
+    try:
+        if database.is_file():
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
+                row=db.execute("SELECT value FROM settings WHERE scope='global' AND key='electron-renderer-content-owner'").fetchone()
+            return json.loads(row[0]) if row else None
+        path=CODEX_HOME/'.codex-global-state.json'
+        return legacy_desktop_owner(path,path.stat().st_mtime_ns)
+    except (OSError,ValueError,sqlite3.Error):
+        return None
+
+
+def account_owner_id(profile):
     if not profile or not profile.get('user') or not profile.get('workspace'):return None
-    path=CODEX_HOME/'.codex-global-state.json'
-    try:owner=desktop_owner(path,path.stat().st_mtime_ns)
-    except (OSError,ValueError):return None
-    if not owner:return None
     identity=json.dumps([profile['user'],profile['workspace']],separators=(',',':'),ensure_ascii=False)
-    return owner==hashlib.sha256(identity.encode()).hexdigest()
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def desktop_account_matches(profile):
+    expected=account_owner_id(profile)
+    owner=desktop_owner()
+    return owner==expected if owner and expected else None
 
 
 def desktop_window(bundle,appid,activate=False):
@@ -304,12 +321,13 @@ class RPC:
             if not cursor:
                 return rows
 
-    async def login(self, result):
+    async def login(self, result, show_link=None):
         from urllib.parse import urlsplit
         url=result['authUrl']
         if urlsplit(url).scheme!='https':
             raise ValueError('登录地址必须使用 HTTPS')
-        webbrowser.open(url)
+        if show_link is None:webbrowser.open(url)
+        else:show_link(url)
         async with asyncio.timeout(300):
             while result['loginId'] not in self.logins:
                 await asyncio.sleep(.25)

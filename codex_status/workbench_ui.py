@@ -135,9 +135,21 @@ class Workbench(GlassBackdrop):
         self.verify.clicked.connect(lambda:self.action.emit('verify',None))
         head.addWidget(self.verify)
         left.addLayout(head)
-        self.add_pool=QPushButton('新建账号槽')
+        self.add_pool=QPushButton('登录新账号')
         self.add_pool.clicked.connect(lambda:self.action.emit('pool_create',None))
         left.addWidget(self.add_pool)
+        self.login_url=''
+        self.login_actions=QWidget()
+        actions=QHBoxLayout(self.login_actions)
+        actions.setContentsMargins(0,0,0,0)
+        self.copy_login=QPushButton('复制登录链接')
+        self.copy_login.clicked.connect(self.copy_login_url)
+        actions.addWidget(self.copy_login)
+        open_login=QPushButton('打开浏览器')
+        open_login.clicked.connect(lambda:QDesktopServices.openUrl(QUrl(self.login_url)))
+        actions.addWidget(open_login)
+        self.login_actions.hide()
+        left.addWidget(self.login_actions)
         self.list=QListWidget()
         self.list.setFrameShape(QFrame.Shape.NoFrame)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -234,6 +246,16 @@ class Workbench(GlassBackdrop):
             self.selected=item.data(Qt.ItemDataRole.UserRole)
             self.details()
 
+    def show_login_link(self,url):
+        self.login_url=url
+        self.copy_login.setText('复制登录链接')
+        self.login_actions.setVisible(bool(url))
+        self.add_pool.setVisible(not url)
+
+    def copy_login_url(self):
+        QGuiApplication.clipboard().setText(self.login_url)
+        self.copy_login.setText('已复制')
+
     def show_state(self,data):
         previous=self.data['active']
         previous_pool=self.data.get('activePool')
@@ -263,7 +285,7 @@ class Workbench(GlassBackdrop):
                 body.addWidget(ElidedLabel(name,'section'))
                 badges=QHBoxLayout()
                 badges.setSpacing(4)
-                if badge:badges.addWidget(pill(badge,'tempPill' if badge=='待载入' else 'currentPill'))
+                if badge:badges.addWidget(pill(badge,'currentPill' if badge in ('当前','窗口当前') else 'tempPill'))
                 badges.addWidget(pill('已记录' if recorded else '临时','savedPill' if recorded else 'tempPill'))
                 badges.addStretch()
                 body.addLayout(badges)
@@ -285,7 +307,8 @@ class Workbench(GlassBackdrop):
         active=self.data['active']
         if key==self.data.get('windowAccount',active):
             return '当前' if key==active else '窗口当前'
-        return '待载入' if key==active else ''
+        if key==active:return '待载入' if self.data.get('windowAccount') else '本机登录'
+        return ''
 
     def can_switch(self,key):
         account=self.data['accounts'].get(key,{})
