@@ -16,7 +16,7 @@ from codex_tasks import CodexTasks
 from account import CODEX_HOME
 from task_screen import TaskCarousel, pack_bitmap, render_model
 from workspace import Workspace
-from native_codex import close_desktop, open_desktop, window_confirms_account
+from native_codex import close_desktop, open_desktop, open_thread, window_confirms_account
 from version import version_tuple
 
 TASK_CHARACTERISTIC = 'cdc00003-7a2b-4f3d-9a10-145850000001'
@@ -63,6 +63,7 @@ class DesktopBridge:
         self.desk.current_tasks=lambda profile:CodexTasks(self.desk.pool_home()).snapshot({'id':profile['workspace'],'user_id':profile['user']})['tasks']
         self.pending_requests={}
         self.window_check=None
+        self.login_task=None
 
     async def check_window_account(self,key):
         for attempt in range(60):
@@ -92,6 +93,23 @@ class DesktopBridge:
         asyncio.run_coroutine_threadsafe(self.handle_action(action,args),self.loop)
 
     async def handle_action(self,action,args):
+        if action=='pool_cancel':
+            if self.login_task and not self.login_task.cancelling():self.login_task.cancel()
+            return
+        if action=='pool_create':
+            if self.login_task:return
+            self.login_task=asyncio.current_task()
+            self.events.login_link.emit('')
+            try:
+                await self.desk.add_slot(self.events.login_link.emit)
+            except TimeoutError:
+                self.events.stage.emit('登录链接已超时')
+            except Exception as error:
+                self.events.stage.emit(str(error))
+            finally:
+                self.login_task=None
+                self.events.login_link.emit(None)
+            return
         async with self.desk.lock:
             self.events.working.emit(True)
             try:
@@ -105,10 +123,8 @@ class DesktopBridge:
                     self.desk.set_auto_activate(bool(args))
                 elif action=='remove':
                     self.desk.remove(args)
-                elif action=='pool_create':
-                    await self.desk.add_slot(self.events.login_link.emit)
                 elif action=='open':
-                    await open_desktop('codex://threads/'+str(uuid.UUID(args)))
+                    await open_thread(args)
                 elif action=='reload_desktop':
                     if args!=self.desk.active:return
                     await close_desktop()
@@ -141,7 +157,7 @@ class DesktopBridge:
                 self.events.stage.emit({'projects':'项目清单已同步','switch':'正在确认 Codex 窗口','record':'当前账号已记录',
                                         'configure':'账号设置已保存','refresh':'账号清单已更新',
                                         'remove':'已从列表移除，账号数据已保留','verify':'账号检查完成',
-                                        'switch_verify':'正在确认 Codex 窗口','pool_create':'账号槽已添加',
+                                        'switch_verify':'正在确认 Codex 窗口',
                                         'pool_switch':'正在确认 Codex 窗口','pool_login':'正在确认 Codex 窗口'}.get(action,''))
                 if switching:
                     self.events.reload_needed.emit(False)

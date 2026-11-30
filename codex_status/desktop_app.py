@@ -35,7 +35,7 @@ class Events(QObject):
     stage = Signal(str)
     working = Signal(bool)
     reload_needed = Signal(bool)
-    login_link = Signal(str)
+    login_link = Signal(object)
     request = Signal(str,str,object)
     ready = Signal()
     connection = Signal(str, str)

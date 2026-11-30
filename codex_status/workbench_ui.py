@@ -136,9 +136,9 @@ class Workbench(GlassBackdrop):
         head.addWidget(self.verify)
         left.addLayout(head)
         self.add_pool=QPushButton('登录新账号')
-        self.add_pool.clicked.connect(lambda:self.action.emit('pool_create',None))
+        self.add_pool.clicked.connect(lambda:self.action.emit('pool_cancel' if self.login_url is not None else 'pool_create',None))
         left.addWidget(self.add_pool)
-        self.login_url=''
+        self.login_url=None
         self.login_actions=QWidget()
         actions=QHBoxLayout(self.login_actions)
         actions.setContentsMargins(0,0,0,0)
@@ -250,7 +250,8 @@ class Workbench(GlassBackdrop):
         self.login_url=url
         self.copy_login.setText('复制登录链接')
         self.login_actions.setVisible(bool(url))
-        self.add_pool.setVisible(not url)
+        self.add_pool.setText('取消登录' if url is not None else '登录新账号')
+        self.add_pool.setEnabled(url is not None or not self.busy)
 
     def copy_login_url(self):
         QGuiApplication.clipboard().setText(self.login_url)
@@ -372,7 +373,7 @@ class Workbench(GlassBackdrop):
         self.record.setEnabled(not self.busy and bool(active) and not active.get('recorded'))
         self.record.setText('当前账号已记录' if active.get('recorded') else '＋  记录当前账号')
         self.verify.setEnabled(not self.busy and any(r.get('recorded') for r in self.data['accounts'].values()))
-        self.add_pool.setEnabled(not self.busy)
+        self.add_pool.setEnabled(self.login_url is not None or not self.busy)
         self.cancel_handoff.setVisible(bool(pending))
         self.cancel_handoff.setEnabled(not self.busy)
         self.edit.setVisible(bool(a.get('recorded')))

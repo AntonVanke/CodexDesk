@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from native_codex import RPC, RPCError, account_owner_id, close_desktop, desktop_account_matches, desktop_owner, open_desktop
+from native_codex import RPC, RPCError, account_owner_id, close_desktop, desktop_account_matches, desktop_owner, open_desktop, open_thread, preferred_thread
 from account import CODEX_HOME, read_account
 from quota_policy import reset_snapshot, reset_detected
 
@@ -172,33 +172,29 @@ class Workspace:
         return True
 
     async def add_slot(self,show_link):
-        pid=self.create_pool()
-        async with self.rpc(pool=pid) as client:
-            active,sessions=await identities(client)
-            if not active:
-                self.progress('等待浏览器登录')
+        self.root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='login-',dir=self.root) as folder:
+            home=Path(folder)
+            (home/'config.toml').write_text('cli_auth_credentials_store = "file"\n',encoding='utf8')
+            async with RPC(home=home) as client:
                 result=await client.call('account/login/start',{'type':'chatgpt'})
-                try:
-                    await client.login(result,show_link)
-                finally:
-                    show_link('')
+                await client.login(result,show_link)
                 active,sessions=await identities(client)
-            if not active:raise RuntimeError('账号槽尚未完成登录')
-            self.update_slot(pid,active,sessions)
-            self.pools[pid].pop('firstLogin',None)
-            accounts=self.state['accounts']
-            if active not in accounts:accounts[active]=self.removed.pop(active,{})
-            row=accounts[active]
-            row.update(sessions[active],validation={'state':'present','at':time.time()})
-            self.save()
-            self.emit()
-            try:
-                quota=await quota_details(client,sessions[active])
-                confirmed,_=await identities(client)
-            except (RPCError,ConnectionError,TimeoutError):
-                return
-            if confirmed==active:
-                row.update(quota,validation={'state':'online','at':quota['updated']})
+                if not active:raise RuntimeError('账号槽尚未完成登录')
+                try:
+                    quota=await quota_details(client,sessions[active])
+                except (RPCError,ConnectionError,TimeoutError):
+                    quota=None
+            async with self.lock:
+                pid=self.create_pool()
+                copy_login(home,self.saved_home(pid))
+                self.update_slot(pid,active,sessions)
+                self.pools[pid].pop('firstLogin',None)
+                accounts=self.state['accounts']
+                if active not in accounts:accounts[active]=self.removed.pop(active,{})
+                row=accounts[active]
+                row.update(sessions[active],validation={'state':'present','at':time.time()})
+                if quota:row.update(quota,validation={'state':'online','at':quota['updated']})
                 self.save()
                 self.emit()
 
@@ -219,7 +215,7 @@ class Workspace:
                 row['validation']=dict(validation,state='present')
         jobs=[{k:v for k,v in job.items() if k!='items'} | {'items':[
             {k:v for k,v in item.items() if k in ('title','status','original','target','recipient','wait','reason','question','summary','messageId')}
-            for item in job['items']]} for job in self.state['jobs'] if job['source']==self.active or (job['target']==self.active and accounts.get(self.active,{}).get('group') and accounts[self.active]['group']==accounts.get(job['source'],{}).get('group'))]
+            for item in job['items']]} for job in self.state['jobs'] if job['source']==self.active or self.shares_handoff(job,self.active)]
         for key,row in accounts.items():
             event=self.state.get('quotaCycles',{}).get(key,{}).get('event')
             if event:row['resetActivation']={'status':event['status'],'at':event['at']}
@@ -504,7 +500,33 @@ class Workspace:
                 turn=recent.get('id'),wait=wait or unknown,question='；'.join(questions),
                 reason='等待确认外部操作结果' if unknown else '等待审批或回答' if wait else '',
                 status='saved',messageId=str(uuid.uuid4())))
-        return items
+        focus=await asyncio.to_thread(preferred_thread,self.sessions[source],owned,items)
+        if focus:self.state.setdefault('lastThreads',{})[source]=focus
+        return items,focus
+
+    def shares_handoff(self,job,key):
+        if not key or job['target']!=key:return False
+        accounts=self.state['accounts']
+        source_group=accounts.get(job['source'],{}).get('group') or ''
+        target_group=accounts.get(key,{}).get('group') or ''
+        return source_group==target_group and bool(source_group or job.get('continueOnSwitch'))
+
+    def return_thread(self,source,key,tid):
+        return next((i['original'] for j in reversed(self.state['jobs']) if j['source']==key and j['target']==source
+                     for i in j['items'] if i.get('target')==tid and i.get('recipient')==source),None)
+
+    async def restore_focus(self,rpc,key,job):
+        focus=job.get('focus')
+        match=next((i for i in job['items'] if focus and i['original']==focus and i.get('recipient')==key),{})
+        tid=match.get('target')
+        if not tid:
+            previous=self.state.get('lastThreads',{}).get(key)
+            choices=[t for t in (self.return_thread(job['source'],key,focus) if focus else None,focus,previous) if t]
+            if choices:
+                visible=await rpc.call('thread/list',{'includedThreadIds':choices,'currentAccountOnly':True})
+                allowed={t['id'] for t in visible['data']}
+                tid=next((t for t in choices if t in allowed),None)
+        if tid:await open_thread(tid)
 
     @asynccontextmanager
     async def restarting_desktop(self,legacy_home=None):
@@ -543,8 +565,8 @@ class Workspace:
             if key not in profiles:raise RuntimeError('请先在 Codex 登录该账号')
             self.progress('保存对话')
             await self.refresh(rpc,detail=False)
-            items=await self.capture(rpc,source) if source else []
-            job=dict(source=source,target=key,items=items,phase='saved',finished=False)
+            items,focus=await self.capture(rpc,source) if source else ([],None)
+            job=dict(source=source,target=key,items=items,focus=focus,continueOnSwitch=True,phase='saved',finished=False)
             job['sourcePool']=job['targetPool']=self.pool
             self.state['jobs'].append(job)
             self.save()
@@ -569,22 +591,21 @@ class Workspace:
         job.update(phase='done',finished=True)
         self.save()
         self.emit()
+        await self.restore_focus(rpc,key,job)
 
     async def restore_items(self,rpc,key,job):
-        group=self.state['accounts'][key].get('group')
         for previous in self.state['jobs']:
             same=previous['source']==key and previous.get('sourcePool','default')==self.pool
-            shared=group and group==self.state['accounts'].get(previous['source'],{}).get('group')
             if not same and previous.get('targetPool','default')!=self.pool:continue
             for item in previous['items']:
                 if item['status'] not in ('saved','held','starting','submitting','prepared'):
                     continue
-                if not same and (not shared or previous['target']!=key):
+                if not same and not self.shares_handoff(previous,key):
                     if previous is job:item['status']='held'
                     continue
                 if item.get('recipient') and item['recipient']!=key:
                     continue
-                await self.resume_item(rpc,key,item)
+                await self.resume_item(rpc,key,item,previous['source'])
 
     async def login_pool(self,rpc,key):
         if key not in self.state['accounts']:raise ValueError('请选择已记录账号')
@@ -604,12 +625,13 @@ class Workspace:
         source_home=self.pool_home()
         target_home=self.pool_home(target)
         source,_=await identities(rpc)
-        items=[]
+        items,focus=[],None
         if source and (old!=target or (expected and source!=expected)):
             await self.refresh(rpc,record=True,detail=False,expected=source)
             self.progress('保存对话')
-            items=await self.capture(rpc,source)
-        job=dict(source=source,target=expected,sourcePool=old,targetPool=target,items=items,phase='saved',finished=True)
+            items,focus=await self.capture(rpc,source)
+        job=dict(source=source,target=expected,sourcePool=old,targetPool=target,items=items,focus=focus,
+                 continueOnSwitch=True,phase='switched',finished=False)
         transition={'target':target,'account':None,'handoff':job}
         if items:
             self.state['poolTransition']=transition
@@ -682,9 +704,10 @@ class Workspace:
             self.pools[target]['historyImported']=True
             await self.refresh(desktop,record=True,expected=active)
             await self.restore_items(desktop,active,job)
-            job['phase']='done'
+            job.update(phase='done',finished=True)
             self.save()
             self.emit()
+            await self.restore_focus(desktop,active,job)
 
     async def cancel(self,rpc):
         job=next((j for j in self.state['jobs'] if not j.get('finished')),None)
@@ -696,7 +719,7 @@ class Workspace:
         self.save()
         self.emit()
 
-    async def resume_item(self,rpc,key,item):
+    async def resume_item(self,rpc,key,item,source=None):
         if (await identities(rpc))[0]!=key:raise RuntimeError('接续期间账号已变化')
         if self.runner and self.runner_key!=key:await self.stop_runner()
         if self.runner is None:
@@ -711,9 +734,13 @@ class Workspace:
         item['recipient']=key
         new_thread=None
         if not item.get('target'):
-            visible=await rpc.call('thread/list',{'includedThreadIds':[item['original']],'currentAccountOnly':True})
-            if not item.get('copy') and any(t['id']==item['original'] for t in visible['data']):
-                item['target']=item['original']
+            returning=self.return_thread(source,key,item['original']) if source!=key else None
+            choices=[t for t in (returning,item['original']) if t]
+            visible=await rpc.call('thread/list',{'includedThreadIds':choices,'currentAccountOnly':True})
+            allowed={t['id'] for t in visible['data']}
+            existing=next((t for t in choices if t in allowed),None)
+            if not item.get('copy') and existing:
+                item['target']=existing
             else:
                 if item['wait']:
                     item['status']='waiting'
@@ -773,10 +800,8 @@ class Workspace:
     async def answer(self,rpc,message_id,reply):
         key,_=await identities(rpc)
         if not key or key!=self.active:raise RuntimeError('请刷新当前账号')
-        accounts=self.state['accounts']
-        group=accounts.get(key,{}).get('group')
         item=next((i for j in reversed(self.state['jobs'])
-                   if j['source']==key or (group and accounts.get(j['source'],{}).get('group')==group)
+                   if j['source']==key or self.shares_handoff(j,key)
                    for i in j['items'] if i.get('messageId')==message_id and
                    i.get('recipient')==key and i['status'] in ('waiting','review')),None)
         if not item:raise RuntimeError('这条交接记录不属于当前共享组')

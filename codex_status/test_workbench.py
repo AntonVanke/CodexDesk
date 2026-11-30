@@ -1,10 +1,11 @@
 """Exercise the account boundaries and switch journal without closing a user's desktop."""
+import asyncio
 import copy
 import json
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 from contextlib import closing
 
@@ -74,7 +75,8 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         self.primary=self.root/'original'
         self.primary.mkdir()
         p=patch('workspace.CODEX_HOME',self.primary);p.start();self.addCleanup(p.stop)
-        for name,mock in [('RPC',lambda _:self.rpc),('close_desktop',AsyncMock()),('open_desktop',AsyncMock())]:
+        for name,mock in [('RPC',lambda _:self.rpc),('close_desktop',AsyncMock()),('open_desktop',AsyncMock()),
+                          ('open_thread',AsyncMock()),('preferred_thread',lambda profile,owned,items:next(iter(owned),None))]:
             p=patch('workspace.'+name,mock);p.start();self.addCleanup(p.stop)
         self.desk=self.reopen()
         for name in ('B','A'):
@@ -110,6 +112,20 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.desk.view()['jobs'],[])
         await self.desk.switch(self.rpc,'A/A')
         self.assertTrue(all(i['recipient']=='A/A' for i in self.desk.state['jobs'][0]['items']))
+
+    async def test_ungrouped_switch_resumes_and_focuses_corresponding_chat(self):
+        from workspace import open_thread
+        for key in ('A/A','B/B'):await self.desk.configure(key,'','')
+        await self.desk.switch(self.rpc,'B/B')
+        job=self.desk.state['jobs'][0]
+        run,approval=job['items']
+        self.assertEqual((run['status'],approval['status']),('resumed','waiting'))
+        self.assertEqual(self.desk.view()['jobs'][0]['source'],'A/A')
+        open_thread.assert_awaited_once_with(run['target'])
+        self.rpc.threads['B'][run['target']]['status']={'type':'active'}
+        await self.desk.switch(self.rpc,'A/A')
+        open_thread.assert_awaited_with('running')
+        self.assertEqual(self.rpc.turns[0][0],run['target'])
 
     async def test_restart_brackets_switch_and_reopens_after_failure(self):
         import workspace
@@ -160,6 +176,38 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         workspace.close_desktop.assert_not_awaited()
         self.assertEqual(self.rpc.active,'A')
 
+    async def test_switch_during_browser_login_then_cancel(self):
+        from desktop_bridge import DesktopBridge
+        from native_codex import RPC
+        bridge=DesktopBridge.__new__(DesktopBridge)
+        bridge.desk=self.desk
+        bridge.events=Mock()
+        bridge.login_task=bridge.window_check=None
+        bridge.usage_wake=asyncio.Event()
+        bridge.publish_quota=Mock()
+        bridge.check_window_account=AsyncMock()
+        self.desk.rpc=lambda *args:self.rpc
+        ready=asyncio.Event()
+        def show(url):
+            if url:ready.set()
+        bridge.events.login_link.emit.side_effect=show
+        private=Accounts(self.root)
+        private.call=AsyncMock(return_value={'loginId':'new','authUrl':'https://example.invalid'})
+        private.login=RPC().login
+        with patch('workspace.RPC',return_value=private):
+            login=asyncio.create_task(bridge.handle_action('pool_create',None))
+            await asyncio.wait_for(ready.wait(),2)
+            bridge.events.working.emit.assert_not_called()
+            await asyncio.wait_for(bridge.handle_action('switch','B/B'),3)
+            self.assertEqual(self.desk.active,'B/B')
+            self.assertFalse(login.done())
+            await bridge.handle_action('pool_cancel',None)
+            with self.assertRaises(asyncio.CancelledError):await login
+        bridge.events.login_link.emit.assert_called_with(None)
+        self.assertIsNone(bridge.login_task)
+        self.assertEqual(set(self.desk.pools),{'default'})
+        self.assertFalse(list(self.root.glob('login-*')))
+
     async def test_empty_pool_login_and_return_after_restart(self):
         from workspace import close_desktop, open_desktop
         peer=Accounts(self.root)
@@ -200,15 +248,18 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
             auth.logins[result['loginId']]={'success':True}
             await auth.login(result,show_link)
             peer.active='B'
-            (home/'auth.json').write_text('B')
+            (peer.home/'auth.json').write_text('B')
         peer.call=call
         peer.login=login
         desk.rpc=api
         desk.remove('B/B')
         links=[]
-        with patch('native_codex.webbrowser.open') as browser:
+        def private(*,home):
+            peer.home=home
+            return peer
+        with patch('workspace.RPC',side_effect=private), patch('native_codex.webbrowser.open') as browser:
             await desk.add_slot(links.append)
-        self.assertEqual(links,['https://example.invalid',''])
+        self.assertEqual(links,['https://example.invalid'])
         browser.assert_not_called()
         self.assertEqual((self.primary/'auth.json').read_text(),'A')
         self.assertEqual(desk.pool,'default')

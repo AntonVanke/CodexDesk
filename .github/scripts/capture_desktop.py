@@ -4,9 +4,9 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QPoint, QRect, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication, QFrame, QMenu, QPushButton
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'codex_status'))
 from desktop_app import Window, app_icon
@@ -62,6 +62,16 @@ window.workspace_updated(dict(active='personal', pending=None, jobs=[], accounts
     'personal': profile('个人账号', 'personal@example.com', '个人空间', 'pro', 82),
     'studio': profile('设计工作室', 'studio@example.com', '工作区', 'business', 64),
 }))
+personal=window.home.data['accounts']['personal']
+personal['projects']=[
+    dict(name='桌面工作台',roots=[{'path':'/Users/studio/Projects/CodexDesk'}],threads=['layout','release']),
+    dict(name='小屏固件',roots=[{'path':'/Users/studio/Projects/DeskDisplay'}],threads=['firmware'])]
+personal['projectChanges']=['项目 · 小屏固件','对话 · 整理发版记录']
+question=dict(title='确认发布截图',status='waiting',recipient='personal',reason='等待回复',
+              question='发布页使用哪一组截图？',summary='工作台和菜单栏面板已完成截图。',messageId='preview')
+window.home.data.update(jobs=[dict(source='studio',target='personal',items=[
+    question,dict(title='整理版本记录',status='resumed',recipient='personal')])],
+    pools={'default':'个人账号','studio':'设计工作室'},activePool='default')
 area = window.screen().availableGeometry()
 frame = QRect(window.rect())
 frame.moveCenter(area.center())
@@ -88,9 +98,68 @@ platform='macOS' if sys.platform=='darwin' else 'Windows'
 out = Path('dist')
 out.mkdir(exist_ok=True)
 capture(window,out/f'CodexDesk-{platform}-overview.png')
+def shot(name,widget=window):
+    QTest.qWait(300)
+    capture(widget,out/f'CodexDesk-{platform}-{name}.png')
+
+def modal(name,open_dialog):
+    errors=[]
+    def take():
+        dialog=app.activeModalWidget()
+        try:
+            shot(name,dialog)
+        except Exception as error:
+            errors.append(error)
+        finally:
+            dialog.reject()
+    QTimer.singleShot(450,take)
+    open_dialog()
+    if errors:raise errors[0]
+
+if sys.platform=='darwin':
+    window.home.tab(1)
+    window.home.toggle_history()
+    shot('projects')
+    project=window.home.scroll.widget().findChild(QFrame,'listRow')
+    project.customContextMenuRequested.emit(QPoint(24,14))
+    shot('project-menu')
+    app.activePopupWidget().close()
+    window.home.tab(2)
+    shot('handovers')
+    modal('reply',lambda:window.home.answer(question))
+    window.home.tab(0)
+    window.home.list.setCurrentRow(1)
+    window.home.show_login_link('https://example.invalid/')
+    assert window.home.switch.isEnabled() and window.home.add_pool.text()=='取消登录'
+    shot('login')
+    window.home.show_login_link(None)
+    menu=window.home.edit.menu()
+    menu.popup(window.home.edit.mapToGlobal(QPoint(0,window.home.edit.height())))
+    shot('manage')
+    menu.close()
+    modal('account-settings',lambda:window.home.edit_account('studio'))
+    modal('remove-account',lambda:window.home.remove_account('studio'))
+    window.home.list.setCurrentRow(0)
 window.open_settings()
 QTest.qWait(250)
 capture(window.preferences,out/f'CodexDesk-{platform}-settings.png')
+if sys.platform=='darwin':
+    window.preferences.findChild(QPushButton,'disclosure').click()
+    window.preferences.resize(424,min(area.height()-30,670))
+    window.open_settings()
+    shot('pairing',window.preferences)
+    window.address='sample'
+    window.device_id='DE5C01'
+    window.refresh_pairing_ui()
+    window.ready()
+    window.connection_changed('已连接',window.address)
+    window.firmware_changed('1.6.0')
+    shot('accessory',window.preferences)
+    modal('screen-style',window.edit_screen_style)
+    firmware=window.upgrade_button.menu()
+    firmware.popup(window.upgrade_button.mapToGlobal(QPoint(0,window.upgrade_button.height())))
+    shot('firmware-menu',window.preferences)
+    firmware.close()
 window.preferences.close()
 
 accounts = window.home.list
@@ -108,6 +177,20 @@ QTest.qWait(300)
 capture(window.quick,out/f'CodexDesk-{platform}-accounts.png')
 window.quick.hide()
 if sys.platform=='darwin':
+    window.tray_menu.popup(window.mapToGlobal(QPoint(220,60)))
+    shot('status-menu',window.tray_menu)
+    window.populate_pools()
+    window.pool_menu.popup(window.tray_menu.mapToGlobal(
+        window.tray_menu.actionGeometry(window.pool_menu.menuAction()).topRight()))
+    shot('slot-menu',window.pool_menu)
+    window.pool_menu.close()
+    window.tray_menu.close()
+    with patch.object(window.bridge,'reply'):
+        modal('task-question',lambda:window.native_request('sample','item/tool/requestUserInput',{
+            'questions':[{'id':'sample','question':'下一步要检查哪个平台？',
+                          'options':[{'label':'macOS'},{'label':'Windows'}]}]}))
+        modal('task-approval',lambda:window.native_request('sample','item/commandExecution/requestApproval',
+                                                         {'cwd':'/Users/studio/Projects/CodexDesk','command':'python -m unittest'}))
     native.performClose_(None)
     QTest.qWait(150)
     assert not window.isVisible()

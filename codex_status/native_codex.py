@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 import plistlib
+import re
 import sqlite3
 import webbrowser
 import time
+import uuid
 from version import APP_VERSION
 import xml.etree.ElementTree as ET
 from functools import cache, lru_cache
@@ -171,6 +173,68 @@ def desktop_account_matches(profile):
     return owner==expected if owner and expected else None
 
 
+def window_route():
+    _,bundle,appid=desktop_paths()
+    if sys.platform=='darwin':
+        from AppKit import NSRunningApplication
+        from ApplicationServices import AXIsProcessTrusted, AXUIElementCreateApplication, AXUIElementCopyAttributeValue
+        if not AXIsProcessTrusted():return ''
+        def attr(element,key):
+            error,value=AXUIElementCopyAttributeValue(element,key,None)
+            return value if not error else None
+        for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid):
+            if not belongs_to_pool(app.processIdentifier(),None):continue
+            window=attr(AXUIElementCreateApplication(app.processIdentifier()),'AXFocusedWindow')
+            if not window:continue
+            nodes=[window]
+            while nodes:
+                node=nodes.pop()
+                if attr(node,'AXRole')=='AXWebArea':
+                    return str(attr(node,'AXURL') or '')
+                nodes.extend(attr(node,'AXChildren') or [])
+        return ''
+    pids=[str(p.pid) for p in psutil.process_iter(['exe','cmdline']) if p.info['exe'] and
+          Path(p.info['exe'])==bundle and not any(a.startswith('--type=') for a in p.info['cmdline'] or [])
+          and belongs_to_pool(p.pid,None)]
+    if not pids:return ''
+    script=r'''
+Add-Type -AssemblyName UIAutomationClient
+$a=[System.Windows.Automation.AutomationElement]
+$scope=[System.Windows.Automation.TreeScope]
+$document=[System.Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
+foreach($w in $a::RootElement.FindAll($scope::Children,[System.Windows.Automation.Condition]::TrueCondition)){
+    if ($w.Current.ProcessId -notin @(PIDS) -or $w.Current.IsOffscreen){continue}
+    $doc=$w.FindFirst($scope::Descendants,$document)
+    $value=$null
+    if($doc -and $doc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value)){$value.Current.Value}
+    break
+}'''.replace('PIDS',','.join(pids))
+    return subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
+                                   creationflags=subprocess.CREATE_NO_WINDOW,timeout=4,text=True)
+
+
+def preferred_thread(profile,owned,items):
+    try:
+        route=window_route()
+        for tid in re.findall(r'(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',route):
+            if tid in owned:return tid
+    except (OSError,subprocess.SubprocessError,RuntimeError,psutil.Error):
+        pass
+    candidates={item['original'] for item in items}
+    try:
+        path=CODEX_HOME/'.codex-global-state.sqlite'
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
+            row=db.execute("SELECT value FROM settings WHERE scope=? AND key='thread-user-activity-times-v1'",
+                           ('electron-owner-atoms:'+account_owner_id(profile),)).fetchone()
+        if row:
+            for address,_ in sorted(json.loads(row[0]).items(),key=lambda pair:pair[1],reverse=True):
+                host,tid=json.loads(address)
+                if host=='local' and tid in (candidates or owned):return tid
+    except (sqlite3.Error,ValueError):
+        pass
+    return next((tid for tid in owned if tid in candidates),None)
+
+
 def desktop_window(bundle,appid,activate=False):
     if sys.platform=='darwin':
         from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
@@ -214,6 +278,10 @@ async def open_desktop(url=None):
         await asyncio.to_thread(subprocess.run,['/usr/bin/open','-a',str(bundle)],check=True)
     else:
         os.startfile('shell:AppsFolder\\'+appid)
+
+
+async def open_thread(tid):
+    await open_desktop('codex://threads/'+str(uuid.UUID(tid)))
 
 
 def window_confirms_account(profile):
