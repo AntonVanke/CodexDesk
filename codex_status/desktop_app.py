@@ -259,6 +259,11 @@ class Window(QWidget):
         self.advice.hide()
         self.advice.clicked.connect(self.follow_suggestion)
         self.home.notices.addWidget(self.advice)
+        self.update_banner=QPushButton()
+        self.update_banner.setObjectName('suggestion')
+        self.update_banner.clicked.connect(self.open_release)
+        self.update_banner.hide()
+        self.home.notices.addWidget(self.update_banner)
         self.pair_card=QFrame()
         self.pair_card.setObjectName('pairing')
         pairing=QVBoxLayout(self.pair_card)
@@ -666,6 +671,9 @@ class Window(QWidget):
         self.bridge.forget()
 
     def paired(self,address,identifier):
+        if self.address!=address:
+            self.device_version=None
+            if self.release:self.show_available_updates()
         self.address=address;self.device_id=identifier
         self.settings.setValue('device/address',address);self.settings.setValue('device/id',identifier)
         self.pair_input.clear()
@@ -726,6 +734,11 @@ class Window(QWidget):
         lines.append('固件 v'+(latest['firmware']['version'] if firmware_new or not self.device_version else self.device_version)+(' 可用' if firmware_new else ' · 已是最新' if self.device_version else ' · 连接后比较'))
         self.update_info.setText('\n'.join(lines))
         available=app_new or firmware_new
+        versions=[]
+        if app_new:versions.append('Codex Desk v'+latest['app']['version'])
+        if firmware_new:versions.append('小屏固件 v'+latest['firmware']['version'])
+        if available:self.update_banner.setText('、'.join(versions)+' 可用　查看更新 ›')
+        self.update_banner.setVisible(available)
         self.release_button.setVisible(available)
         self.release_action.setEnabled(available)
         self.settings_button.setToolTip('设置 · 有可用更新' if available else '设置')

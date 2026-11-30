@@ -105,4 +105,4 @@ jobs:
           fi
           gh release create "$tag" packages/* codex_status/update.json --target "$GITHUB_SHA" --latest \
             --title "Codex Desk ${tag} · Windows / Mac" \
-            --notes '修复切换账号后原对话提示「已在另一个应用中打开」。每条后台任务在回合结束时独立释放对话，工作台自动回到切换前的对话。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
+            --notes '主页会提示可用的 Codex Desk 或小屏固件新版本。点击「查看更新」打开 GitHub 发布页，可手动下载。内置屏幕固件 v1.6.0。Mac 安装包为 ad hoc 签名，未经 Apple 公证。'
