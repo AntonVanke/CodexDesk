@@ -16,7 +16,7 @@ from codex_tasks import CodexTasks
 from account import CODEX_HOME
 from task_screen import TaskCarousel, pack_bitmap, render_model
 from workspace import Workspace
-from native_codex import close_desktop, open_desktop, open_thread, window_confirms_account
+from native_codex import close_desktop, open_desktop, open_thread, return_to_thread, window_confirms_account
 from version import version_tuple
 
 TASK_CHARACTERISTIC = 'cdc00003-7a2b-4f3d-9a10-145850000001'
@@ -75,7 +75,12 @@ class DesktopBridge:
                 focus=self.desk.focus_thread
                 if focus and focus[0]==key:
                     try:
-                        await open_thread(focus[1])
+                        if focus in self.desk.writers:
+                            self.events.stage.emit('正在接续原对话')
+                            await self.desk.wait_for_writer(focus)
+                            if self.desk.focus_thread!=focus or self.desk.active!=key:return
+                            if not await asyncio.to_thread(window_confirms_account,self.desk.live):continue
+                        await return_to_thread(focus[1])
                     except (OSError,RuntimeError,ValueError) as error:
                         self.events.stage.emit(f'已切换账号，打开对话失败：{error}')
                         return
@@ -133,6 +138,12 @@ class DesktopBridge:
                 elif action=='remove':
                     self.desk.remove(args)
                 elif action=='open':
+                    focus=(self.desk.active,args)
+                    if focus in self.desk.writers:
+                        if self.window_check:self.window_check.cancel()
+                        self.desk.focus_thread=focus
+                        self.window_check=asyncio.create_task(self.check_window_account(self.desk.active))
+                        return
                     await open_thread(args)
                 elif action=='reload_desktop':
                     if args!=self.desk.active:return

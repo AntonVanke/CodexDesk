@@ -173,25 +173,46 @@ def desktop_account_matches(profile):
     return owner==expected if owner and expected else None
 
 
-def window_route():
+CONFLICT_TITLES=('已在另一个应用中打开','This is open in another app','已在另一個應用程式中開啟')
+RETRY_LABELS=('重试','Retry','重試')
+
+
+def window_route(*,retry_thread=None):
+    if retry_thread:retry_thread=str(uuid.UUID(retry_thread))
     _,bundle,appid=desktop_paths()
     if sys.platform=='darwin':
         from AppKit import NSRunningApplication
-        from ApplicationServices import AXIsProcessTrusted, AXUIElementCreateApplication, AXUIElementCopyAttributeValue
-        if not AXIsProcessTrusted():return ''
+        from ApplicationServices import AXIsProcessTrusted, AXUIElementCreateApplication, AXUIElementCopyAttributeValue, AXUIElementPerformAction
+        if not AXIsProcessTrusted():return 'unavailable' if retry_thread else ''
         def attr(element,key):
             error,value=AXUIElementCopyAttributeValue(element,key,None)
             return value if not error else None
-        for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid):
-            if not belongs_to_pool(app.processIdentifier(),None):continue
-            window=attr(AXUIElementCreateApplication(app.processIdentifier()),'AXFocusedWindow')
-            if not window:continue
-            nodes=[window]
+        def descendants(element):
+            nodes=[element]
             while nodes:
                 node=nodes.pop()
-                if attr(node,'AXRole')=='AXWebArea':
-                    return str(attr(node,'AXURL') or '')
+                yield node
                 nodes.extend(attr(node,'AXChildren') or [])
+        for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(appid):
+            if not belongs_to_pool(app.processIdentifier(),None):continue
+            if retry_thread and not app.isActive():continue
+            window=attr(AXUIElementCreateApplication(app.processIdentifier()),'AXFocusedWindow')
+            if not window:continue
+            for node in descendants(window):
+                if attr(node,'AXRole')=='AXWebArea':
+                    route=str(attr(node,'AXURL') or '')
+                    if not retry_thread:return route
+                    if re.search(r'/threads?/[0-9a-f-]{36}',route,re.I) and retry_thread not in route:return ''
+                    for label in descendants(node):
+                        if attr(label,'AXRole')!='AXStaticText' or attr(label,'AXValue') not in CONFLICT_TITLES:continue
+                        group=label
+                        for _ in range(5):
+                            group=attr(group,'AXParent')
+                            if not group or group==node:break
+                            for button in descendants(group):
+                                if attr(button,'AXRole')=='AXButton' and attr(button,'AXTitle') in RETRY_LABELS:
+                                    if AXUIElementPerformAction(button,'AXPress')==0:return 'retried'
+                    return ''
         return ''
     pids=[str(p.pid) for p in psutil.process_iter(['exe','cmdline']) if p.info['exe'] and
           Path(p.info['exe'])==bundle and not any(a.startswith('--type=') for a in p.info['cmdline'] or [])
@@ -199,6 +220,7 @@ def window_route():
     if not pids:return ''
     script=r'''
 Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 $a=[System.Windows.Automation.AutomationElement]
 $scope=[System.Windows.Automation.TreeScope]
 $document=[System.Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
@@ -206,9 +228,36 @@ foreach($w in $a::RootElement.FindAll($scope::Children,[System.Windows.Automatio
     if ($w.Current.ProcessId -notin @(PIDS) -or $w.Current.IsOffscreen){continue}
     $doc=$w.FindFirst($scope::Descendants,$document)
     $value=$null
-    if($doc -and $doc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value)){$value.Current.Value}
+    if(!$doc){continue}
+    $route=if($doc.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value)){$value.Current.Value}
+    if('THREAD_ID' -eq ''){$route;break}
+    if($a::FocusedElement.Current.ProcessId -ne $w.Current.ProcessId){continue}
+    if($route -match '/threads?/[0-9a-f-]{36}' -and $route -notlike '*THREAD_ID*'){continue}
+    $walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach($title in @(CONFLICT_TITLES)){
+        $label=$doc.FindFirst($scope::Descendants,[System.Windows.Automation.PropertyCondition]::new($a::NameProperty,$title))
+        if(!$label -or $label.Current.IsOffscreen){continue}
+        $group=$label
+        for($i=0;$i -lt 5;$i++){
+            $group=$walker.GetParent($group)
+            if(!$group -or $group -eq $doc){break}
+            foreach($name in @(RETRY_LABELS)){
+                $button=$group.FindFirst($scope::Descendants,[System.Windows.Automation.PropertyCondition]::new($a::NameProperty,$name))
+                $invoke=$null
+                if($button -and !$button.Current.IsOffscreen -and $button.Current.IsEnabled -and
+                   $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
+                    $invoke.Invoke()
+                    'retried'
+                    return
+                }
+            }
+        }
+    }
     break
 }'''.replace('PIDS',','.join(pids))
+    script=script.replace('THREAD_ID',retry_thread or '')
+    script=script.replace('CONFLICT_TITLES',','.join(map(repr,CONFLICT_TITLES)))
+    script=script.replace('RETRY_LABELS',','.join(map(repr,RETRY_LABELS)))
     return subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
                                    creationflags=subprocess.CREATE_NO_WINDOW,timeout=4,text=True)
 
@@ -284,6 +333,17 @@ async def open_thread(tid):
     await open_desktop('codex://threads/'+str(uuid.UUID(tid)))
 
 
+async def return_to_thread(tid):
+    await open_thread(tid)
+    for delay in (.5,1,2):
+        await asyncio.sleep(delay)
+        try:
+            status=await asyncio.to_thread(window_route,retry_thread=tid)
+        except (OSError,subprocess.SubprocessError,psutil.Error):
+            return
+        if status.strip() in ('retried','unavailable'):return
+
+
 def window_confirms_account(profile):
     if desktop_account_matches(profile) is not True:return False
     _,bundle,appid=desktop_paths()
@@ -309,6 +369,7 @@ class RPC:
         self.pending = {}
         self.logins = {}
         self.turn_watchers = {}
+        self.handoff_events = None
 
     def watch_turn(self,thread):
         self.turn_watchers[thread]=asyncio.get_running_loop().create_future()
@@ -358,6 +419,7 @@ class RPC:
                         self.logins[params.get('loginId')]=params
                     elif msg['method']=='turn/completed':
                         params=msg['params']
+                        if self.handoff_events is not None:self.handoff_events.put_nowait(params)
                         done=self.turn_watchers.pop(params['threadId'],None)
                         if done is not None and not done.done():done.set_result(params['turn'])
                 elif (future := self.pending.get(msg.get('id'))) is not None and not future.done():
@@ -366,6 +428,7 @@ class RPC:
                     else:
                         future.set_result(msg['result'])
         finally:
+            if self.handoff_events is not None:self.handoff_events.put_nowait(None)
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError('Codex 接口已关闭'))

@@ -1,6 +1,6 @@
 import asyncio
 import copy
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import date
 import hashlib
 import json
@@ -81,6 +81,32 @@ async def quota_details(rpc, profile):
     return details
 
 
+class HandoffWriter:
+    def __init__(self,client):
+        self.client=client
+        self.events=client.handoff_events=asyncio.Queue()
+        self.thread=None
+        self.turn=None
+
+    async def start_turn(self,tid,message_id,text):
+        try:
+            result=await self.client.call('turn/start',dict(threadId=tid,clientUserMessageId=message_id,
+                input=[{'type':'text','text':text}]))
+        except TimeoutError:
+            thread=(await self.client.call('thread/read',{'threadId':tid}))['thread']
+            if thread['status']['type']=='active':self.thread=tid
+            raise
+        self.thread,self.turn=tid,result['turn']['id']
+
+    async def finish(self):
+        try:
+            while (event:=await self.events.get()) is not None:
+                if event['threadId']==self.thread and (self.turn is None or event['turn']['id']==self.turn):
+                    break
+        finally:
+            await self.client.__aexit__(None,None,None)
+
+
 class Workspace:
     def __init__(self, root, notify, progress, requests, after_activation=None):
         self.root=Path(root)
@@ -121,9 +147,8 @@ class Workspace:
         self.progress=progress
         self.requests=requests
         self.lock=asyncio.Lock()
-        self.runner=None
+        self.writers={}
         self.current_tasks=lambda profile: []
-        self.runner_key=None
         self.activation_task=None
         self.after_activation=after_activation
         for entry in self.state.get('quotaCycles',{}).values():
@@ -457,11 +482,12 @@ class Workspace:
     async def capture(self,rpc,source):
         owned=await self.owned_threads(rpc)
         local={t['id']:t for t in await asyncio.to_thread(self.current_tasks,self.sessions[source]) if t['active'] or t.get('questions')}
-        if self.runner and self.runner_key==source:
-            loaded=await self.runner.pages('thread/loaded/list')
-            for tid in loaded:
-                if tid in owned:
-                    owned[tid]=(await self.runner.call('thread/read',{'threadId':tid}))['thread']
+        for (key,tid),(writer,task) in list(self.writers.items()):
+            if key==source and tid in owned and not task.done():
+                try:
+                    owned[tid]=(await writer.client.call('thread/read',{'threadId':tid}))['thread']
+                except ConnectionError:
+                    pass
         items=[]
         for tid,t in owned.items():
             flags=(t.get('status') or {}).get('activeFlags',[])
@@ -571,28 +597,27 @@ class Workspace:
             job['sourcePool']=job['targetPool']=self.pool
             self.state['jobs'].append(job)
             self.save()
-        if source!=key or job['phase']!='opened':
+        restart=source!=key or job['phase']!='opened'
+        if restart:
             await self.stop_runner()
-            async with self.restarting_desktop():
-                if source!=key:
-                    self.progress('切换账号')
-                    result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
-                                           accountId=profiles[key]['workspace'],allowBrowserLogin=True))
-                    if 'authUrl' in result:await rpc.login(result)
-                    if (await identities(rpc))[0]!=key:
-                        raise RuntimeError('Codex 未切换到目标账号')
-                    job['phase']='switched'
-                    self.save()
-        job['phase']='opened'
-        self.save()
-        self.progress('恢复对话')
-        await self.refresh(rpc)
-        if not self.live.get('projects'):await self.projects(rpc)
-        await self.restore_items(rpc,key,job)
+        async with self.restarting_desktop() if restart else nullcontext():
+            if source!=key:
+                self.progress('切换账号')
+                result=await rpc.call('accountSession/switch',dict(sessionId=profiles[key]['session'],
+                                       accountId=profiles[key]['workspace'],allowBrowserLogin=True))
+                if 'authUrl' in result:await rpc.login(result)
+                if (await identities(rpc))[0]!=key:
+                    raise RuntimeError('Codex 未切换到目标账号')
+                job['phase']='switched'
+                self.save()
+            self.progress('恢复对话')
+            await self.refresh(rpc)
+            if not self.live.get('projects'):await self.projects(rpc)
+            await self.restore_items(rpc,key,job)
+            await self.restore_focus(rpc,key,job)
         job.update(phase='done',finished=True)
         self.save()
         self.emit()
-        await self.restore_focus(rpc,key,job)
 
     async def restore_items(self,rpc,key,job):
         for previous in self.state['jobs']:
@@ -695,20 +720,21 @@ class Workspace:
             self.sessions={}
             self.checked=False
             self.save()
-        async with self.rpc() as desktop:
             if legacy_threads:
-                existing=await self.owned_threads(desktop)
-                for tid,t in legacy_threads.items():
-                    path=t.get('path')
-                    if tid not in existing and path and Path(path).is_file():
-                        await desktop.call('thread/resume',{'threadId':tid,'path':path})
+                async with self.rpc() as importer:
+                    existing=await self.owned_threads(importer)
+                    for tid,t in legacy_threads.items():
+                        path=t.get('path')
+                        if tid not in existing and path and Path(path).is_file():
+                            await importer.call('thread/resume',{'threadId':tid,'path':path})
             self.pools[target]['historyImported']=True
-            await self.refresh(desktop,record=True,expected=active)
-            await self.restore_items(desktop,active,job)
+            async with self.rpc() as desktop:
+                await self.refresh(desktop,record=True,expected=active)
+                await self.restore_items(desktop,active,job)
+                await self.restore_focus(desktop,active,job)
             job.update(phase='done',finished=True)
             self.save()
             self.emit()
-            await self.restore_focus(desktop,active,job)
 
     async def cancel(self,rpc):
         job=next((j for j in self.state['jobs'] if not j.get('finished')),None)
@@ -722,16 +748,11 @@ class Workspace:
 
     async def resume_item(self,rpc,key,item,source=None):
         if (await identities(rpc))[0]!=key:raise RuntimeError('接续期间账号已变化')
-        if self.runner and self.runner_key!=key:await self.stop_runner()
-        if self.runner is None:
-            self.runner=await self.rpc(self.requests).__aenter__()
-            self.runner_key=key
-        run=self.runner
-        if (await identities(run))[0]!=key:
-            await self.stop_runner()
-            self.runner=run=await self.rpc(self.requests).__aenter__()
-            self.runner_key=key
-            if (await identities(run))[0]!=key:raise RuntimeError('接续进程的账号不匹配')
+        async with self.handoff_writer(key) as writer:
+            await self.restore_item(rpc,key,item,source,writer)
+
+    async def restore_item(self,rpc,key,item,source,writer):
+        run=writer.client
         item['recipient']=key
         new_thread=None
         if not item.get('target'):
@@ -742,6 +763,8 @@ class Workspace:
             existing=next((t for t in choices if t in allowed),None)
             if not item.get('copy') and existing:
                 item['target']=existing
+            elif not item.get('copy') and item['status']!='starting':
+                item['target']=item['original']
             else:
                 if item['wait']:
                     item['status']='waiting'
@@ -763,6 +786,10 @@ class Workspace:
             item['status']='prepared'
             self.save()
         tid=item['target']
+        if (key,tid) in self.writers:
+            item['status']='resumed'
+            self.save()
+            return
         if item['status']=='submitting':
             turns=(await run.call('thread/turns/list',{'threadId':tid,'limit':4,'sortDirection':'desc','itemsView':'full'}))['data']
             seen=any(i.get('clientId')==item['messageId'] for t in turns for i in t['items'])
@@ -772,13 +799,15 @@ class Workspace:
         try:
             thread=new_thread or (await run.call('thread/resume',{'threadId':tid}))['thread']
         except RPCError as error:
-            if tid!=item['original'] or not any(word in str(error).lower() for word in ('not found','not authorized','forbidden','access denied','permission denied')):
+            if tid!=item['original'] or not any(word in str(error).lower() for word in ('not found','no rollout found','not authorized','forbidden','access denied','permission denied')):
                 raise
             item.pop('target')
             item['copy']=True
             self.save()
-            return await self.resume_item(rpc,key,item)
+            return await self.restore_item(rpc,key,item,source,writer)
         if (thread.get('status') or {}).get('type')=='active':
+            writer.thread=tid
+            writer.turn=next((t['id'] for t in reversed(thread.get('turns') or []) if t['status']=='inProgress'),None)
             item['status']='waiting' if item['wait'] else 'resumed'
         elif item['wait']:
             item['status']='waiting'
@@ -791,7 +820,7 @@ class Workspace:
                 if tid!=item['original']:prompt+='\n\n'+item['summary']
                 item['status']='submitting'
                 self.save()
-                await run.call('turn/start',dict(threadId=tid,clientUserMessageId=item['messageId'],input=[{'type':'text','text':prompt}]))
+                await writer.start_turn(tid,item['messageId'],prompt)
                 item['status']='resumed'
                 self.save()
                 if tid!=item['original']:
@@ -806,25 +835,24 @@ class Workspace:
                    for i in j['items'] if i.get('messageId')==message_id and
                    i.get('recipient')==key and i['status'] in ('waiting','review')),None)
         if not item:raise RuntimeError('这条交接记录不属于当前共享组')
-        if self.runner and self.runner_key!=key:await self.stop_runner()
-        if self.runner is None:
-            self.runner=await self.rpc(self.requests).__aenter__()
-            self.runner_key=key
-        if (await identities(self.runner))[0]!=key:raise RuntimeError('接续账号已改变')
+        async with self.handoff_writer(key) as writer:
+            await self.submit_answer(writer,item,reply)
+
+    async def submit_answer(self,writer,item,reply):
+        run=writer.client
         tid=item.get('target')
         if tid:
-            await self.runner.call('thread/resume',{'threadId':tid})
+            await run.call('thread/resume',{'threadId':tid})
         else:
             project=next((p['id'] for p in self.live.get('projects',[]) if os.path.normcase(os.path.abspath(item['cwd'])) in roots_key(p['roots'])),None)
-            created=await self.runner.call('thread/start',{'cwd':item['cwd'],'projectId':project})
+            created=await run.call('thread/start',{'cwd':item['cwd'],'projectId':project})
             item['target']=tid=created['thread']['id']
             self.save()
         item['status']='submitting'
         item['messageId']=str(uuid.uuid4())
         self.save()
         try:
-            await self.runner.call('turn/start',{'threadId':tid,'clientUserMessageId':item['messageId'],
-                'input':[{'type':'text','text':item['summary']+'\n用户答复：'+reply}]})
+            await writer.start_turn(tid,item['messageId'],item['summary']+'\n用户答复：'+reply)
         except BaseException:
             item.update(status='review',reason='请核对答复是否已经送达')
             self.save()
@@ -832,9 +860,31 @@ class Workspace:
         item['status']='resumed'
         self.save()
 
+    @asynccontextmanager
+    async def handoff_writer(self,key):
+        client=await self.rpc(self.requests).__aenter__()
+        writer=HandoffWriter(client)
+        try:
+            if (await identities(client))[0]!=key:raise RuntimeError('接续账号已改变')
+            yield writer
+        finally:
+            if writer.thread is None:
+                await client.__aexit__(None,None,None)
+            else:
+                focus=(key,writer.thread)
+                async def release():
+                    try:
+                        await writer.finish()
+                    finally:
+                        self.writers.pop(focus,None)
+                self.writers[focus]=(writer,asyncio.create_task(release()))
+
+    async def wait_for_writer(self,focus):
+        entry=self.writers.get(focus)
+        if entry:await asyncio.shield(entry[1])
+
     async def stop_runner(self):
-        if self.runner:
-            await self.runner.__aexit__(None,None,None)
-            self.runner=None
-            self.runner_key=None
+        entries=list(self.writers.values())
+        for writer,_ in entries:writer.events.put_nowait(None)
+        await asyncio.gather(*(task for _,task in entries))
 

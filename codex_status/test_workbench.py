@@ -58,12 +58,18 @@ class Accounts:
         if method=='thread/name/set':return {}
         if method=='thread/metadata/update':
             threads[p['threadId']]['projectId']=p['projectId'];return {}
-        if method=='thread/resume':return {'thread':threads[p['threadId']]}
+        if method=='thread/read':return {'thread':threads[p['threadId']]}
+        if method=='thread/resume':
+            from native_codex import RPCError
+            if p['threadId'] not in threads:raise RPCError('thread not found')
+            return {'thread':threads[p['threadId']]}
         if method=='turn/start':
             self.turns.append((p['threadId'],p['clientUserMessageId']))
             if self.fail_after_send:
                 self.fail_after_send=False
                 raise ConnectionError('响应中断')
+            if getattr(self,'handoff_events',None) is not None:
+                self.handoff_events.put_nowait({'threadId':p['threadId'],'turn':{'id':'new-turn','status':'completed'}})
             return {'turn':{'id':'new-turn'}}
         raise AssertionError(method)
 
@@ -79,6 +85,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
                           ('preferred_thread',lambda profile,owned,items:next(iter(owned),None))]:
             p=patch('workspace.'+name,mock);p.start();self.addCleanup(p.stop)
         self.desk=self.reopen()
+        self.addAsyncCleanup(self.desk.stop_runner)
         for name in ('B','A'):
             self.rpc.active=name
             await self.desk.refresh(self.rpc,True)
@@ -125,7 +132,7 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         bridge.desk=self.desk
         bridge.events=Mock()
         with patch('desktop_bridge.window_confirms_account',side_effect=[False,True]) as confirms, \
-                patch('desktop_bridge.open_thread',new_callable=AsyncMock) as opened, patch('desktop_bridge.asyncio.sleep',new_callable=AsyncMock):
+                patch('desktop_bridge.return_to_thread',new_callable=AsyncMock) as opened, patch('desktop_bridge.asyncio.sleep',new_callable=AsyncMock):
             await bridge.check_window_account('B/B')
             self.assertEqual(confirms.call_count,2)
             opened.assert_awaited_once_with(run['target'])
@@ -182,6 +189,45 @@ class SwitchingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError,'登录'):await self.desk.switch(self.rpc,'expired')
         workspace.close_desktop.assert_not_awaited()
         self.assertEqual(self.rpc.active,'A')
+
+    async def test_handoff_releases_only_the_finished_chat_before_returning(self):
+        from desktop_bridge import DesktopBridge
+        desk=self.desk
+        clients=[]
+        for tid in ('first','second'):
+            client=AsyncMock()
+            client.__aenter__.return_value=client
+            client.call.return_value={'turn':{'id':'turn-'+tid}}
+            clients.append(client)
+        desk.rpc=Mock(side_effect=clients)
+        with patch('workspace.identities',new=AsyncMock(return_value=(desk.active,{}))):
+            for tid in ('first','second'):
+                async with desk.handoff_writer(desk.active) as writer:
+                    await writer.start_turn(tid,'message-'+tid,'继续')
+        desk.focus_thread=(desk.active,'first')
+        bridge=DesktopBridge.__new__(DesktopBridge)
+        bridge.desk=desk
+        bridge.events=Mock()
+        waiting=asyncio.Event()
+        bridge.events.stage.emit.side_effect=lambda text:waiting.set() if text=='正在接续原对话' else None
+        async def open_original(tid):
+            self.assertEqual(tid,'first')
+            clients[0].__aexit__.assert_awaited_once()
+            clients[1].__aexit__.assert_not_called()
+        with patch('desktop_bridge.window_confirms_account',return_value=True), \
+                patch('desktop_bridge.return_to_thread',side_effect=open_original) as opened:
+            check=asyncio.create_task(bridge.check_window_account(desk.active))
+            await asyncio.wait_for(waiting.wait(),3)
+            clients[0].handoff_events.put_nowait({'threadId':'first','turn':{'id':'earlier','status':'completed'}})
+            await asyncio.sleep(0)
+            opened.assert_not_awaited()
+            clients[0].handoff_events.put_nowait({'threadId':'first','turn':{'id':'turn-first','status':'completed'}})
+            await asyncio.wait_for(check,3)
+            opened.assert_awaited_once()
+        clients[1].handoff_events.put_nowait({'threadId':'second','turn':{'id':'turn-second','status':'interrupted'}})
+        await asyncio.wait_for(desk.wait_for_writer((desk.active,'second')),2)
+        clients[1].__aexit__.assert_awaited_once()
+        self.assertEqual(desk.writers,{})
 
     async def test_switch_during_browser_login_then_cancel(self):
         from desktop_bridge import DesktopBridge
