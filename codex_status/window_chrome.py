@@ -5,15 +5,15 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QToolButton, QVBoxLa
 
 
 class WindowChrome(QObject):
+    @staticmethod
+    def flags(kind,buttons):
+        if sys.platform=='win32':
+            return kind|Qt.WindowType.FramelessWindowHint|(buttons & Qt.WindowType.WindowMinMaxButtonsHint)
+        return kind|buttons|Qt.WindowType.ExpandedClientAreaHint|Qt.WindowType.NoTitleBarBackgroundHint
+
     def __init__(self,window):
         super().__init__(window)
         self.window=window
-        flags=window.windowFlags()
-        if sys.platform=='win32':
-            flags|=Qt.WindowType.FramelessWindowHint
-        else:
-            flags|=Qt.WindowType.ExpandedClientAreaHint|Qt.WindowType.NoTitleBarBackgroundHint
-        window.setWindowFlags(flags)
         window.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea,False)
         window.installEventFilter(self)
 
@@ -22,7 +22,7 @@ class WindowChrome(QObject):
             if sys.platform=='darwin' and event.type()==QEvent.Type.Show:
                 QTimer.singleShot(0,self,self.hide_caption)
         elif event.type()==QEvent.Type.MouseButtonDblClick and event.button()==Qt.MouseButton.LeftButton:
-            if self.window.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint:
+            if self.window.windowType()==Qt.WindowType.Window:
                 if self.window.isMaximized():self.window.showNormal()
                 else:self.window.showMaximized()
                 return True
@@ -60,7 +60,7 @@ class WindowChrome(QObject):
 
 class DeskDialog(QDialog):
     def __init__(self,parent,title):
-        flags=Qt.WindowType.Dialog|Qt.WindowType.CustomizeWindowHint|Qt.WindowType.WindowCloseButtonHint
+        flags=WindowChrome.flags(Qt.WindowType.Dialog,Qt.WindowType.CustomizeWindowHint|Qt.WindowType.WindowCloseButtonHint)
         super().__init__(parent,flags)
         self.setWindowTitle(title)
         self.chrome=WindowChrome(self)

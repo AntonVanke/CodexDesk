@@ -1,5 +1,4 @@
 import os
-import getpass
 import plistlib
 from pathlib import Path
 import subprocess
@@ -8,7 +7,7 @@ import time
 import re
 from datetime import datetime, timezone, timedelta
 
-from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl
+from PySide6.QtCore import QObject, Signal, QSettings, QTimer, Qt, QSize, QUrl, QLockFile, QStandardPaths
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QAction, QImage, QFontMetrics, QDesktopServices, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -97,7 +96,8 @@ def label(text, name=None):
 
 class Window(QWidget):
     def __init__(self, icon):
-        flags=Qt.WindowType.Window|Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowSystemMenuHint|Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint
+        flags=WindowChrome.flags(Qt.WindowType.Window,Qt.WindowType.WindowTitleHint|Qt.WindowType.WindowSystemMenuHint|
+                                 Qt.WindowType.WindowMinMaxButtonsHint|Qt.WindowType.WindowCloseButtonHint)
         super().__init__(None,flags)
         self.chrome=WindowChrome(self)
         if sys.platform=='win32':
@@ -816,7 +816,9 @@ class Window(QWidget):
 
     def restore(self):
         self.quick.hide()
-        self.showNormal()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -843,29 +845,73 @@ class Window(QWidget):
         QApplication.instance().quit()
 
 
+def instance_server_name():
+    if sys.platform=='win32':
+        import ctypes
+        name=ctypes.create_unicode_buffer(257)
+        size=ctypes.c_ulong(len(name))
+        if not ctypes.windll.advapi32.GetUserNameW(name,ctypes.byref(size)):raise ctypes.WinError()
+        username=name.value
+    else:
+        import pwd
+        username=pwd.getpwuid(os.getuid()).pw_name
+    return 'CodexDesk-2-'+username
+
+
+def forward_launch(server_name,background):
+    existing = QLocalSocket()
+    existing.connectToServer(server_name)
+    if not existing.waitForConnected(100):return False
+    existing.write(b'background' if background else b'show')
+    if existing.bytesToWrite():
+        existing.waitForBytesWritten(200)
+    existing.disconnectFromServer()
+    return True
+
+
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    server_name = 'CodexDesk-2-' + getpass.getuser()
-    existing = QLocalSocket()
-    existing.connectToServer(server_name)
-    if existing.waitForConnected(200):
-        existing.write(b'show')
-        existing.waitForBytesWritten(200)
-        return
+    background='--background' in sys.argv
+    server_name=instance_server_name()
+    directory=Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation))/'CodexDesk'
+    directory.mkdir(parents=True,exist_ok=True)
+    lock=QLockFile(str(directory/'desktop.lock'))
+    lock.setStaleLockTime(0)
+    for _ in range(40):
+        if lock.tryLock(0):break
+        if forward_launch(server_name,background):return
+        time.sleep(.05)
+    else:return
+    if forward_launch(server_name,background):return
     server = QLocalServer()
-    if not server.listen(server_name):return
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(server_name):
+        if sys.platform=='win32' or not QLocalServer.removeServer(server_name) or not server.listen(server_name):return
     icon = app_icon()
     app.setWindowIcon(icon)
     window = Window(icon)
+    def receive(connection):
+        request=bytearray()
+        def read():
+            request.extend(bytes(connection.readAll()))
+        def disconnected():
+            read()
+            if request!=b'background' and not window.quitting:window.restore()
+            connection.deleteLater()
+        connection.readyRead.connect(read)
+        connection.disconnected.connect(disconnected)
+        if connection.state()==QLocalSocket.LocalSocketState.UnconnectedState:disconnected()
+        else:read()
     def activate():
-        connection = server.nextPendingConnection()
-        connection.disconnectFromServer()
-        window.restore()
+        while server.hasPendingConnections():receive(server.nextPendingConnection())
     server.newConnection.connect(activate)
-    if '--background' not in sys.argv:
-        window.show()
-    sys.exit(app.exec())
+    if not background:window.show()
+    try:
+        app.exec()
+    finally:
+        server.close()
+        lock.unlock()
 
 
 if __name__ == '__main__':
